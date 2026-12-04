@@ -1,0 +1,10 @@
+# Customize this factual description before you generate the final PDF.
+We started from Greek news and institutional seed domains, followed permitted internal and external links,
+and collected candidate registrable domains. Our crawler used robots.txt, a minimum 1.25-second spacing
+between requests to the same registrable domain, and a common configuration shared by both team members.
+We retained each homepage text and counted alphabetic words using Unicode rules. A domain was accepted only
+when at least 50 percent of its homepage words were Greek according to the assignment's two Unicode ranges.
+We audited a random sample with a fixed seed and live homepage checks, recording failed sites as failures.
+
+# Replace this paragraph with actual sources, mode changes, surprises and what you would change next.
+We monitored the accepted-domain yield, unreachable sites and the effect of discovery sources on results.

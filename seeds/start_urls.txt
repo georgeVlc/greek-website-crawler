@@ -1,0 +1,5 @@
+# small real-site starter seeds. Add more only when their crawl policies permit it.
+https://www.ertnews.gr/
+https://www.kathimerini.gr/
+https://www.naftemporiki.gr/
+https://www.gov.gr/

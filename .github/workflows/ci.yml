@@ -1,0 +1,26 @@
+name: Validate crawler (Linux + Windows)
+
+on: [push, pull_request]
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.12
+        run: uv python install 3.12
+      - name: Install locked dependencies
+        run: uv sync --locked --all-extras
+      - name: Run descriptive tests
+        run: uv run --locked pytest
+      - name: Verify source syntax
+        run: uv run --locked python -m compileall -q src
+      - name: Verify CLI and offline demo
+        run: |
+          uv run --locked hellas --help
+          uv run --locked hellas demo

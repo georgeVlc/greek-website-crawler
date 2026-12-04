@@ -1,0 +1,121 @@
+# team-wide experiment settings; review changes together before a crawl.
+project:
+  policy_version: "assignment2-partA-2026-12-03"
+  default_mode: balanced
+  seed_file: seeds/start_urls.txt
+  sample_seed: 3352606  # Replace with your team's chosen seed before drawing the final sample.
+  sample_size: 200
+  database: output/crawl.sqlite3
+  user_agent: "GreekWebsiteResearchBot/0.1 (+mailto:REPLACE_WITH_YOUR_EMAIL)"
+
+# these modes change discovery breadth, never the official Greek decision rule.
+discovery:
+  focused:
+    depth: 2
+    max_requests: 180
+    max_domains: 12
+    max_pages_per_domain: 12
+    external_links: none
+    sitemap: true
+  balanced:
+    depth: 3
+    max_requests: 2400
+    max_domains: 450
+    max_pages_per_domain: 4
+    external_links: greek_hints
+    sitemap: true
+  # visit high-confidence cross-language discoveries without exploring every foreign link.
+  targeted:
+    depth: 2
+    max_requests: 2500
+    max_domains: 650
+    max_pages_per_domain: 2
+    external_links: targeted
+    sitemap: true
+  broad:
+    depth: 4
+    max_requests: 8000
+    max_domains: 2500
+    max_pages_per_domain: 3
+    external_links: all
+    sitemap: true
+
+crawl:
+  # at most one request per second per registrable domain, including www/subdomains.
+  seconds_per_domain: 1.25
+  concurrency: 12
+  timeout_seconds: 18
+  max_response_mb: 5
+  max_retries: 1
+  max_sitemap_urls: 8000
+  max_sitemap_files_per_domain: 3
+  max_candidates_per_run: 30000  # keep additional URL discoveries even when crawl budgets fill.
+
+qualification:
+  # eXACT Part A rule. Never silently replace this with an ML prediction.
+  min_greek_word_share: 0.50
+
+# seed import and public archive lookups have their own bounded budgets.
+import:
+  per_domain: 2
+  limit: 200000
+
+commoncrawl:
+  indexes: 2
+  per_domain: 100
+  delay_seconds: 2.0
+
+# shared discovery priorities; calibrated using observed accepted/checked homepage yield.
+frontier:
+  seed_priority: 100
+  sitemap_priority: 65
+  hyperlink_priority: 35
+  greek_page_bonus: 20
+  source_yield_bonus: 60
+  resume_batch_multiplier: 3
+  # leave part of the domain budget free for domains discovered DURING this run.
+  # without this, a large saved backlog can consume the whole domain budget first.
+  startup_pending_fraction: 0.70
+  status_preview_size: 10
+
+# fetching policy: exclusions never imply that a domain is not Greek.
+policy:
+  # skip these destination hosts and their subdomains, while retaining provenance.
+  skip_domains:
+    - instagram.com
+    - linkedin.com
+    - twitter.com
+    - x.com
+    - facebook.com
+    - tiktok.com
+    - threads.net
+    - pinterest.com
+  # soft penalties apply only when candidates are prioritized for crawling.
+  source_penalties:
+    vogue.gr: 50
+    vogue.in: 50
+    vogue.es: 50
+    entainpartners.com: 50
+  cooldown_seconds:
+    rate_limited: 21600   # six hours, or longer if Retry-After says so
+    server_error: 3600
+    timeout: 1800
+    dns_failure: 3600
+    network_error: 1800
+    tls_error: 7200
+  max_cooldown_seconds: 86400
+  # each deferred homepage check represents an estimated one avoided request.
+  request_saving_estimate_per_skip: 1
+
+# scheduler: verify new domains before following ordinary internal article links.
+scheduling:
+  homepage_priority: 1000
+  sitemap_priority: 80
+  internal_page_priority: 10
+
+# targeted exploration promotes some broad-only candidates using prior source outcomes.
+# these settings affect scheduling only, not the Greek homepage decision.
+targeted:
+  min_source_checks: 4
+  min_source_yield: 0.65
+  preferred_suffixes: [".gr", ".cy", ".ελ"]

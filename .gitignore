@@ -1,0 +1,47 @@
+# local Python installations and caches are machine-specific
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.mypy_cache/
+.coverage
+htmlcov/
+*.py[cod]
+
+# crawl datasets, transient Scrapy resume state and analysis artifacts are local
+# use `hellas snapshot` to exchange/back up data, NOT Git
+output/
+*.sqlite3
+*.sqlite3-*
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-*
+*.log
+
+# generated seed imports/handoffs (curated seeds/start_urls.txt IS tracked)
+seeds/imported.txt
+seeds/commoncrawl.txt
+seeds/handoffs-*.txt
+seeds/handoffs-*.jsonl
+
+# secrets, local configs and OS/editor artifacts
+.env
+.env.*
+!.env.example
+config/*.before-*
+*.local.yaml
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# build artifacts and local research backups
+build/
+dist/
+*.egg-info/
+*.zip
+
+# the submission/ folder holds explicitly frozen, reviewed final evidence
+# do not add `submission/` to this ignore file.
