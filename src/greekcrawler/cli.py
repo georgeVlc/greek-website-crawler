@@ -120,6 +120,8 @@ def main(argv=None) -> None:
     crawl.add_argument("--seeds", help="Alternative seed file (default: shared YAML)")
     crawl.add_argument("--worker", default="0/1", help="Optional domain partition: 0/2 or 1/2")
     crawl.add_argument("--job", help="Optional stable job name for restart/resume")
+    crawl.add_argument("--focus-sources", default="",
+                       help="Prioritize pending candidates attributed to comma-separated source domains")
 
     sub.add_parser("export", help="Export one accepted domain per line")
     sub.add_parser("status", help="Inspect pending URLs, accepted domains and productive sources")
@@ -174,7 +176,8 @@ def main(argv=None) -> None:
         measurements = work / "analysis" / "runs"
         baseline = start_measurement(db, job, mode, cfg, index, total, folder=measurements)
         run_spider("web", cfg, spider_args={"mode": mode, "seeds": seeds,
-            "run_id": job, "shard": index, "shards": total},
+            "run_id": job, "shard": index, "shards": total,
+            "focus_sources": args.focus_sources},
             job=f"{job}-{mode}-{index}of{total}", db=db, workspace=work)
         results = finish_measurement(db, baseline, folder=measurements)
         print(f"[MEASURE] starting eligible={results['initial_eligible_pending']} "

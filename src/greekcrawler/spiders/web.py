@@ -17,6 +17,7 @@ from greekcrawler.storage import connect, pending_candidates, sync_policy, sourc
 from greekcrawler.urls import domain_of, homepage_candidates, normalize_url, shard_of
 from greekcrawler.policy import (cooldown_base, cooldown_delay, skip_reason,
                                  source_is_productive, targeted_candidate)
+from greekcrawler.frontier_queue import select_startup
 
 
 class GreekWebSpider(scrapy.Spider):
@@ -25,7 +26,7 @@ class GreekWebSpider(scrapy.Spider):
     name = "web"
 
     def __init__(self, seeds="seeds/start_urls.txt", mode="balanced", run_id="run-1",
-                 shards=1, shard=0, **kwargs):
+                 shards=1, shard=0, focus_sources="", **kwargs):
         """Load shared crawl budgets and deterministic domain ownership."""
         super().__init__(**kwargs)
         self.config = load_config()
@@ -37,6 +38,11 @@ class GreekWebSpider(scrapy.Spider):
         self.scheduling = self.config["scheduling"]
         self.mode = mode
         self.run_id = run_id
+        # focus is opt-in and affects startup order, never Greek qualification.
+        supplied = [value.strip() for value in str(focus_sources).split(",") if value.strip()]
+        self.focus_sources = tuple(dict.fromkeys(domain_of(value) for value in supplied))
+        if None in self.focus_sources:
+            raise ValueError("--focus-sources requires valid registrable domain names")
         self.config_hash = config_hash(self.config)
         self.policy_version = self.config["project"]["policy_version"]
         self.shards, self.shard = int(shards), int(shard)
@@ -87,7 +93,6 @@ class GreekWebSpider(scrapy.Spider):
             (datetime.now(timezone.utc).isoformat(timespec='seconds'),))}
         self.logger.info("[POLICY] pre-existing skipped=%d restored=%d cooling=%d",
                          changes['skipped'], changes['restored'], len(self.active_cooldowns))
-        cap = int(self.limits["max_domains"] * self.frontier_settings["resume_batch_multiplier"])
         pending = []
         if self.mode != "focused":
             for row in pending_candidates(db, self.frontier_settings["source_yield_bonus"],
@@ -102,8 +107,6 @@ class GreekWebSpider(scrapy.Spider):
                 pending.append(dict(row))
                 if self.mode == "targeted" and not row["balanced_ok"]:
                     self.targeted_promoted += 1
-                if len(pending) >= cap:
-                    break
         db.close()
 
         seeds = []
@@ -123,12 +126,43 @@ class GreekWebSpider(scrapy.Spider):
             for item in self._discover(url, parent=None, method="seed", depth=0, balanced_ok=True):
                 yield item
 
+            # a seed can point directly at a directory or member-list page. the
+            # homepage check alone cannot discover links on that deeper page.
+            # schedule it separately as a non-counting page, with the usual
+            # robots policy, domain delay, request budget and page cap applied.
+            domain = domain_of(url)
+            parts = urlsplit(url)
+            is_deep_seed = parts.path not in ("", "/") or bool(parts.query)
+            if (is_deep_seed and domain in self.home_scheduled
+                    and self.page_counts[domain] < self.limits["max_pages_per_domain"]):
+                meta = self._base_meta("page", domain, None, "seed", 0)
+                request = self._request(url, self.parse_page, meta,
+                                        priority=self.scheduling.get("seed_page_priority", 500))
+                if request:
+                    self.page_counts[domain] += 1
+                    self.logger.info("[SEED-PAGE] queued=%s", url)
+                    yield request
+
         # reserve a fraction of the per-run domain budget for NEW links discovered
         # while parsing responses. Otherwise the saved backlog consumes all slots,
         # and a new domain cannot be checked until a later job.
         startup_cap = max(1, int(self.limits["max_domains"] *
                                  self.frontier_settings.get("startup_pending_fraction", 0.70)))
-        for row in pending:
+        # source-diverse selection avoids starvation by giant directory lists.
+        # focus_sources adds a measured, temporary priority boost without any
+        # SQL rewrite or permanent database mutation.
+        slots = max(0, startup_cap - self.domain_count)
+        chosen = select_startup(
+            pending, slots,
+            source_cap=self.frontier_settings.get("startup_source_cap", 20),
+            focus_sources=self.focus_sources,
+            focus_fraction=self.frontier_settings.get("focus_source_fraction", 0.75),
+            focus_source_cap=self.frontier_settings.get("focus_source_cap", 80),
+        )
+        self.logger.info("[FRONTIER-PLAN] eligible=%d selected=%d focus=%s focused=%d",
+                         len(pending), len(chosen), ",".join(self.focus_sources) or "none",
+                         sum(r.get("source_domain") in self.focus_sources for r in chosen))
+        for row in chosen:
             if self.domain_count >= startup_cap:
                 break
             domain = row["domain"]

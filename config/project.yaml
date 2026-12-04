@@ -72,7 +72,11 @@ frontier:
   hyperlink_priority: 35
   greek_page_bonus: 20
   source_yield_bonus: 60
-  resume_batch_multiplier: 3
+  # source diversity prevents large directory lists from occupying every slot.
+  startup_source_cap: 20
+  # optional --focus-sources experiment: reserve slots fairly across those sources.
+  focus_source_fraction: 0.75
+  focus_source_cap: 80
   # leave part of the domain budget free for domains discovered DURING this run.
   # without this, a large saved backlog can consume the whole domain budget first.
   startup_pending_fraction: 0.70
@@ -110,6 +114,8 @@ policy:
 # scheduler: verify new domains before following ordinary internal article links.
 scheduling:
   homepage_priority: 1000
+  # crawl explicitly listed directory paths after homepage requests, before ordinary articles.
+  seed_page_priority: 500
   sitemap_priority: 80
   internal_page_priority: 10
 
