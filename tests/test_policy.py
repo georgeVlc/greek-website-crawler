@@ -116,3 +116,37 @@ def test_exports_and_analysis_report_skip_cooldown_and_new_acceptance(tmp_path):
     assert by_run['check-run']['new_accepted'] == 1
     assert by_run['check-run']['homepage_domains_checked'] == 2
     assert json.loads((tmp_path / 'analysis' / 'crawl_analysis.json').read_text())['policy']['skip_reasons']
+
+
+def test_malformed_domain_skip_survives_policy_sync(tmp_path):
+    """Only configurable exclusions can be restored; malformed URLs cannot."""
+    db = connect(tmp_path / "database.sqlite3")
+    save_observation(db, candidate("invalid .gr"))
+    save_observation(db, {"kind": "policy_skip", "domain": "invalid .gr",
+        "url": "https://invalid .gr/", "reason": "malformed_domain",
+        "run_id": "invalid-run"})
+    db.commit()
+    assert sync_policy(db, {"skip_domains": []}, "next-run") == {
+        "skipped": 0, "restored": 0}
+    row = db.execute("SELECT status, skip_reason FROM frontier").fetchone()
+    assert row["status"] == "skipped"
+    assert row["skip_reason"] == "malformed_domain"
+    db.close()
+
+
+def test_failed_refresh_does_not_erase_accepted_homepage(tmp_path):
+    """An accepted site's saved Greek text must survive a later network outage."""
+    db = connect(tmp_path / "database.sqlite3")
+    save_observation(db, candidate("greek.gr"))
+    save_observation(db, {"kind": "homepage", "domain": "greek.gr",
+        "url": "https://greek.gr/", "status_code": 200,
+        "decision": "greek", "greek_share": 1., "word_count": 2,
+        "greek_word_count": 2, "text": "Ελληνική γλώσσα", "run_id": "good"})
+    save_observation(db, {"kind": "homepage", "domain": "greek.gr",
+        "url": "https://greek.gr/", "decision": "cooldown",
+        "error": "timeout", "run_id": "offline"})
+    saved = db.execute("SELECT decision, greek_share FROM domains WHERE domain='greek.gr'").fetchone()
+    assert (saved["decision"], saved["greek_share"]) == ("greek", 1.)
+    assert db.execute("SELECT status FROM frontier WHERE domain='greek.gr'").fetchone()[0] == "done"
+    assert db.execute("SELECT COUNT(*) FROM observations WHERE domain='greek.gr'").fetchone()[0] == 2
+    db.close()

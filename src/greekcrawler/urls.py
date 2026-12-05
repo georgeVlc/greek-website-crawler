@@ -5,6 +5,7 @@ from __future__ import annotations
 from hashlib import sha256
 import ipaddress
 import re
+import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import tldextract
@@ -12,6 +13,20 @@ import tldextract
 # use a bundled public suffix snapshot for repeatable results on both machines.
 _extract = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=False)
 TRACKING_KEYS = {"fbclid", "gclid", "msclkid", "igshid", "ref_src"}
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+
+def valid_hostname(host: str) -> bool:
+    """Reject unsafe DNS hosts before Scrapy constructs a request."""
+    if not host or any(unicodedata.category(char)[0] in "CZ" for char in host):
+        return False
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    return (len(ascii_host) <= 253 and all(
+        _HOST_LABEL.fullmatch(label) for label in ascii_host.split(".")
+    ))
 
 
 def normalize_url(raw: str) -> str | None:
@@ -30,6 +45,8 @@ def normalize_url(raw: str) -> str | None:
         if parts.username or parts.password:
             return None
         host = parts.hostname.lower().rstrip(".")
+        if not valid_hostname(host):
+            return None
         port = parts.port
         if port and not ((parts.scheme.lower() == "https" and port == 443)
                          or (parts.scheme.lower() == "http" and port == 80)):

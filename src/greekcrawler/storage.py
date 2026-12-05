@@ -195,6 +195,13 @@ def save_observation(db: sqlite3.Connection, item: dict) -> None:
     if kind != "homepage":
         return
 
+    # A failed refresh must not erase a previously accepted homepage's text
+    # and classification. Keep the transient attempt in observations above.
+    if item.get("decision") == "cooldown":
+        existing = db.execute("SELECT decision FROM domains WHERE domain=?", (domain,)).fetchone()
+        if existing and existing["decision"] == "greek":
+            return
+
     text = item.get("text", "")
     db.execute("""INSERT INTO domains
         (domain,homepage_url,homepage_text,word_count,greek_word_count,
@@ -273,7 +280,10 @@ def sync_policy(db: sqlite3.Connection, policy: dict, run_id: str) -> dict:
               (row["domain"], "skip", reason, run_id,
                row["source_domain"], now))
             skipped += 1
-        elif not reason and row["status"] == "skipped":
+        elif (not reason and row["status"] == "skipped"
+              and (row["skip_reason"] or "").startswith("excluded_domain:")):
+            # Restore only exclusions removed from config. Malformed domains
+            # are intrinsically invalid and must remain skipped across jobs.
             db.execute("""UPDATE frontier SET status='pending',skip_reason=NULL,last_seen=?
                           WHERE domain=?""", (now, row["domain"]))
             restored += 1

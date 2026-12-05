@@ -26,13 +26,31 @@ class GreekWebSpider(scrapy.Spider):
     name = "web"
 
     def __init__(self, seeds="seeds/start_urls.txt", mode="balanced", run_id="run-1",
-                 shards=1, shard=0, focus_sources="", **kwargs):
+                 shards=1, shard=0, focus_sources="", verify_only="0",
+                 verify_pool="balanced", max_domains="", **kwargs):
         """Load shared crawl budgets and deterministic domain ownership."""
         super().__init__(**kwargs)
         self.config = load_config()
         if mode not in self.config["discovery"]:
             raise ValueError(f"Unknown discovery mode: {mode}")
-        self.limits = self.config["discovery"][mode]
+        self.limits = dict(self.config["discovery"][mode])
+        # verification uses the balanced request budget but never discovers links.
+        flag = str(verify_only).strip().lower()
+        if flag not in ("0", "1", "false", "true", "no", "yes"):
+            raise ValueError("verify_only must be true or false")
+        self.verify_only = flag in ("1", "true", "yes")
+        self.verify_pool = str(verify_pool).strip().lower()
+        if self.verify_pool not in ("balanced", "broad-only", "all"):
+            raise ValueError("verify_pool must be balanced, broad-only or all")
+        if self.verify_only and mode != "balanced":
+            raise ValueError("--verify-only requires balanced mode")
+        if not self.verify_only and self.verify_pool != "balanced":
+            raise ValueError("--verify-pool requires --verify-only")
+        if str(max_domains).strip():
+            requested = int(max_domains)
+            if not self.verify_only or not 1 <= requested <= self.limits["max_domains"]:
+                raise ValueError("--max-domains requires --verify-only and a number within the mode budget")
+            self.limits["max_domains"] = requested
         self.frontier_settings = self.config["frontier"]
         self.policy = self.config["policy"]
         self.scheduling = self.config["scheduling"]
@@ -94,20 +112,77 @@ class GreekWebSpider(scrapy.Spider):
         self.logger.info("[POLICY] pre-existing skipped=%d restored=%d cooling=%d",
                          changes['skipped'], changes['restored'], len(self.active_cooldowns))
         pending = []
+        malformed = []
         if self.mode != "focused":
             for row in pending_candidates(db, self.frontier_settings["source_yield_bonus"],
                                           self.policy.get('source_penalties', {})):
                 if shard_of(row["domain"], self.shards) != self.shard:
                     continue
-                if self.mode == "balanced" and not row["balanced_ok"]:
+                if self.verify_only:
+                    # avoid cooldown retries in a verification experiment: only
+                    # strictly pending candidates are part of its frozen cohort.
+                    if row["status"] != "pending":
+                        continue
+                    if self.verify_pool == "balanced" and not row["balanced_ok"]:
+                        continue
+                    if self.verify_pool == "broad-only" and row["balanced_ok"]:
+                        continue
+                elif self.mode == "balanced" and not row["balanced_ok"]:
                     continue
-                if self.mode == "targeted" and not targeted_candidate(
+                if not self.verify_only and self.mode == "targeted" and not targeted_candidate(
                         dict(row), self.targeted_sources, self.targeted_settings):
+                    continue
+                # legacy candidate rows can contain malformed DNS hostnames.
+                # mark them skipped rather than aborting the whole spider.
+                if domain_of(f"https://{row['domain']}/") != row["domain"]:
+                    malformed.append(dict(row))
                     continue
                 pending.append(dict(row))
                 if self.mode == "targeted" and not row["balanced_ok"]:
                     self.targeted_promoted += 1
         db.close()
+
+        for row in malformed:
+            domain = row["domain"]
+            self.skipped_domains.add(domain)
+            self.policy_skips += 1
+            self.logger.warning("[INVALID-DOMAIN] skipping frontier entry %r", domain)
+            yield self._record(
+                "policy_skip", domain, row["candidate_url"], row["source_url"],
+                row["discovery_method"] or "frontier", reason="malformed_domain")
+
+        if self.verify_only:
+            # no seeds, discovery pages or candidate events in this path. using
+            # the full budget converts backlog into checked homepage decisions.
+            chosen = select_startup(
+                pending, self.limits["max_domains"],
+                source_cap=self.frontier_settings.get("startup_source_cap", 20),
+                focus_sources=self.focus_sources,
+                focus_fraction=self.frontier_settings.get("focus_source_fraction", 0.75),
+                focus_source_cap=self.frontier_settings.get("focus_source_cap", 80),
+            )
+            self.logger.info(
+                "[START] mode=verify-only pool=%s worker=%d/%d eligible=%d max_domains=%d",
+                self.verify_pool, self.shard, self.shards, len(pending), self.limits["max_domains"])
+            self.logger.info("[FRONTIER-PLAN] eligible=%d selected=%d focus=%s focused=%d",
+                             len(pending), len(chosen), ",".join(self.focus_sources) or "none",
+                             sum(r.get("source_domain") in self.focus_sources for r in chosen))
+            for row in chosen:
+                domain = row["domain"]
+                if domain in self.home_scheduled or domain in self.known_checked:
+                    continue
+                request = self._home_request(
+                    domain, 0, row["source_url"], row["discovery_method"] or "frontier",
+                    0, priority=int(row["rank"]))
+                if request is None:
+                    continue
+                self.home_scheduled.add(domain)
+                self.domain_count += 1
+                self.loaded_pending += 1
+                yield request
+            self.logger.info("[FRONTIER] verify-only queued=%d reserved_for_new=0 requests=%d",
+                             self.loaded_pending, self.request_count)
+            return
 
         seeds = []
         for raw in self.seeds.read_text(encoding="utf-8").splitlines():
@@ -193,10 +268,16 @@ class GreekWebSpider(scrapy.Spider):
             return None
         if self.request_count >= self.limits["max_requests"]:
             return None
+        try:
+            request = scrapy.Request(url=key, callback=callback, errback=self.on_error,
+                                     meta=meta, priority=priority, dont_filter=False)
+        except ValueError as exc:
+            # one bad URL must never stop all remaining queued homepages.
+            self.logger.warning("[INVALID-URL] ignored %r: %s", key, exc)
+            return None
         self.request_count += 1
         self.scheduled_urls.add(key)
-        return scrapy.Request(url=key, callback=callback, errback=self.on_error,
-                              meta=meta, priority=priority, dont_filter=False)
+        return request
 
     def _priority(self, method, greek_source=False):
         """Compute a stable initial priority from shared configuration."""
@@ -297,7 +378,8 @@ class GreekWebSpider(scrapy.Spider):
         """Create an observation carrying the exact crawl configuration metadata."""
         return {"kind": kind, "domain": domain, "url": url,
                 "parent_url": parent, "discovery_method": method,
-                "run_id": self.run_id, "discovery_mode": self.mode,
+                "run_id": self.run_id,
+                "discovery_mode": "verify-only" if self.verify_only else self.mode,
                 "config_hash": self.config_hash, "policy_version": self.policy_version,
                 **extra}
 
@@ -340,6 +422,8 @@ class GreekWebSpider(scrapy.Spider):
                            final_url=response.url, status_code=response.status,
                            html_lang=response.css("html::attr(lang)").get(),
                            title=response.css("title::text").get(), text=text, **stats)
+        if self.verify_only:
+            return
         yield from self._links(response, parent_is_greek=stats["decision"] == "greek")
         if self.limits["sitemap"]:
             yield from self._queue_sitemap(domain, response.url)
@@ -372,22 +456,37 @@ class GreekWebSpider(scrapy.Spider):
                            max_cooldown_seconds=self.policy['max_cooldown_seconds'],
                            retry_after_seconds=retry_seconds)
 
-    def _failed_home(self, meta, url, status, reason):
-        """Try fallback hosts; leave unfinished checks pending if the budget runs out."""
+    def _next_home_request(self, meta):
+        """Try the next untried variant; DNS failure applies to both URL schemes."""
         domain = meta["website"]
-        index = meta.get("home_index", 0) + 1
-        req = self._home_request(domain, index, meta.get("parent_url"),
-                                 meta["discovery_method"], meta.get("crawl_depth", 0))
+        failed_hosts = set(meta.get("dns_failed_hosts", ()))
+        urls = homepage_candidates(domain)
+        for index in range(meta.get("home_index", 0) + 1, len(urls)):
+            # Retrying the same unresolved host over HTTP cannot fix DNS.
+            if urlsplit(urls[index]).hostname in failed_hosts:
+                continue
+            request = self._home_request(domain, index, meta.get("parent_url"),
+                                         meta["discovery_method"],
+                                         meta.get("crawl_depth", 0))
+            if request:
+                request.meta["dns_failed_hosts"] = tuple(sorted(failed_hosts))
+                return request
+        return None
+
+    def _failed_home(self, meta, url, status, reason):
+        """Try alternate homepages; don't mark a budget-limited check as down."""
+        req = self._next_home_request(meta)
         if req:
             yield req
         elif self.request_count < self.limits["max_requests"]:
             self.outcomes["down"] += 1
-            self.logger.warning("[DOWN] %s reason=%s", domain, reason)
-            yield self._record("homepage", domain, url, meta.get("parent_url"),
+            self.logger.warning("[DOWN] %s reason=%s", meta["website"], reason)
+            yield self._record("homepage", meta["website"], url, meta.get("parent_url"),
                                meta["discovery_method"], final_url=url,
                                status_code=status, error=reason, decision="down")
         else:
-            self.logger.info("[DEFER] %s remains pending (request budget reached)", domain)
+            self.logger.info("[DEFER] %s remains pending (request budget reached)",
+                             meta["website"])
 
     def parse_page(self, response):
         """Follow links on internal pages without counting those pages as websites."""
@@ -402,6 +501,8 @@ class GreekWebSpider(scrapy.Spider):
 
     def _links(self, response, parent_is_greek):
         """Store outbound domains even when the current mode cannot visit them."""
+        if self.verify_only:
+            return
         depth = response.meta.get("crawl_depth", 0) + 1
         parent_domain = response.meta["website"]
         for anchor in response.css("a[href]"):
@@ -426,11 +527,17 @@ class GreekWebSpider(scrapy.Spider):
 
     def _queue_sitemap(self, domain, parent_url):
         """Try the conventional sitemap path within the configured budget."""
+        if self.verify_only:
+            return
         if self.sitemap_counts[domain] >= self.config["crawl"]["max_sitemap_files_per_domain"]:
             return
         self.sitemap_counts[domain] += 1
         meta = self._base_meta("sitemap", domain, parent_url, "sitemap", 0)
-        req = self._request(f"https://{domain}/sitemap.xml", self.parse_sitemap, meta,
+        # A working homepage may be on www while the bare hostname has no DNS.
+        # Request the sitemap from the actual successful host and scheme.
+        parts = urlsplit(parent_url)
+        sitemap_url = f"{parts.scheme}://{parts.netloc}/sitemap.xml"
+        req = self._request(sitemap_url, self.parse_sitemap, meta,
                             priority=self.scheduling['sitemap_priority'])
         if req:
             yield req
@@ -469,6 +576,30 @@ class GreekWebSpider(scrapy.Spider):
             else:
                 yield from self._discover(target, response.url, "sitemap", 1, balanced_ok=True)
 
+    def _network_homepage_fallback(self, meta, failed_url, reason):
+        """Try alternate homepage URLs before deferring a transient host failure.
+
+        The bare host and www can have different DNS, TLS and server behavior.
+        This does not bypass a robots denial or a 429 rate limit: those are
+        handled separately and remain terminal/temporarily deferred.
+        """
+        failed_hosts = set(meta.get("dns_failed_hosts", ()))
+        if reason == "dns_failure":
+            failed_hosts.add(urlsplit(failed_url).hostname)
+        # Carry failed DNS hostnames across fallbacks so we don't retry a
+        # nonexistent hostname using a different protocol.
+        meta = {**meta, "dns_failed_hosts": tuple(sorted(failed_hosts))}
+        request = self._next_home_request(meta)
+        if request:
+            self.logger.info("[HOME-FALLBACK] domain=%s reason=%s to=%s",
+                             meta["website"], reason, request.url)
+            yield request
+        elif self.request_count < self.limits["max_requests"]:
+            yield from self._cooldown(meta, failed_url, reason)
+        else:
+            self.logger.info("[DEFER] %s remains pending (fallback budget reached)",
+                             meta["website"])
+
     def on_error(self, failure):
         """Record network failures without bypassing robots.txt restrictions."""
         request = failure.request
@@ -492,13 +623,14 @@ class GreekWebSpider(scrapy.Spider):
                                    meta.get("parent_url"), meta.get("discovery_method"),
                                    final_url=request.url, error="robots_disallowed", decision="blocked")
             elif 'dns' in reason.lower() or 'resolve' in reason.lower() or 'lookup' in reason.lower():
-                yield from self._cooldown(meta, request.url, 'dns_failure')
+                yield from self._network_homepage_fallback(meta, request.url, 'dns_failure')
             elif 'timeout' in reason.lower() or 'timed out' in reason.lower():
-                yield from self._cooldown(meta, request.url, 'timeout')
+                yield from self._network_homepage_fallback(meta, request.url, 'timeout')
             elif 'certificate' in reason.lower() or 'tls' in reason.lower() or 'ssl' in reason.lower():
-                yield from self._cooldown(meta, request.url, 'tls_error')
+                # Try a hostname with its own valid certificate; never disable TLS checking.
+                yield from self._network_homepage_fallback(meta, request.url, 'tls_error')
             else:
-                yield from self._cooldown(meta, request.url, 'network_error')
+                yield from self._network_homepage_fallback(meta, request.url, 'network_error')
         else:
             self.logger.warning("[ERROR] %s %s", request.url, reason)
             yield self._record(meta.get("kind", "page"), domain, request.url,
@@ -506,9 +638,11 @@ class GreekWebSpider(scrapy.Spider):
 
     def closed(self, reason):
         """Show a concise summary when Scrapy finishes or stops the job."""
-        self.logger.info('[FINISH] reason=%s requests=%d candidates=%d verified=%d greek=%d '
-                         'blocked=%d cooldown=%d skipped=%d promoted=%d',
-                         reason, self.request_count, len(self.seen_candidates),
-                         sum(self.outcomes.values()), self.outcomes['greek'],
+        # Cooldowns are temporary failures, not homepage-language verifications.
+        classified = sum(self.outcomes[k] for k in ('greek', 'not_greek', 'blank'))
+        self.logger.info('[FINISH] reason=%s requests=%d candidates=%d classified=%d '
+                         'greek=%d down=%d blocked=%d cooldown=%d skipped=%d promoted=%d',
+                         reason, self.request_count, len(self.seen_candidates), classified,
+                         self.outcomes['greek'], self.outcomes['down'],
                          self.outcomes['blocked'], self.outcomes['cooldown'],
                          self.policy_skips, self.targeted_promoted)

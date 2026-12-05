@@ -25,7 +25,8 @@ def _path(folder: Path, job: str, suffix: str) -> Path:
 
 def start_measurement(db_path: str, job: str, mode: str, cfg: dict,
                       worker_index: int = 0, workers: int = 1,
-                      folder: str | Path = "output/analysis/runs") -> Path:
+                      folder: str | Path = "output/analysis/runs",
+                      verify_only: bool = False, verify_pool: str = "balanced") -> Path:
     """Freeze this worker's eligible pending cohort before scheduling any requests."""
     out = Path(folder)
     out.mkdir(parents=True, exist_ok=True)
@@ -36,18 +37,30 @@ def start_measurement(db_path: str, job: str, mode: str, cfg: dict,
     db = connect(db_path)
     sources = {r["source"]: r for r in source_report(db, limit=None)}
     pending = []
-    for row in db.execute("SELECT * FROM frontier WHERE status='pending'"):
+    # Normal crawls also schedule expired cooldowns; verification-only
+    # intentionally excludes them. Match the spider's actual eligible queue.
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for row in db.execute("""SELECT * FROM frontier
+          WHERE status='pending' OR (? = 0 AND status='cooldown' AND cooldown_until <= ?)""",
+          (int(verify_only), now)):
         if shard_of(row["domain"], workers) != worker_index:
             continue
         if mode == "focused":
             continue
-        if mode == "balanced" and not row["balanced_ok"]:
+        if verify_only:
+            if verify_pool == "balanced" and not row["balanced_ok"]:
+                continue
+            if verify_pool == "broad-only" and row["balanced_ok"]:
+                continue
+        elif mode == "balanced" and not row["balanced_ok"]:
             continue
-        if mode == "targeted" and not targeted_candidate(dict(row), sources, cfg.get("targeted", {})):
+        elif mode == "targeted" and not targeted_candidate(dict(row), sources, cfg.get("targeted", {})):
             continue
         pending.append(row["domain"])
     baseline = {
         "job": job, "mode": mode, "worker": f"{worker_index}/{workers}",
+        "verification_only": bool(verify_only),
+        "verify_pool": verify_pool if verify_only else None,
         "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "eligible_pending_domains": sorted(set(pending)),
         "accepted_domains_before": sorted(_names(db, """
@@ -56,6 +69,7 @@ def start_measurement(db_path: str, job: str, mode: str, cfg: dict,
         "checked_before": db.execute(
             "SELECT COUNT(*) FROM domains WHERE checked_at IS NOT NULL").fetchone()[0],
         "candidate_domains_before": db.execute("SELECT COUNT(*) FROM frontier").fetchone()[0],
+        "pending_before": db.execute("SELECT COUNT(*) FROM frontier WHERE status='pending'").fetchone()[0],
     }
     db.close()
     path.write_text(json.dumps(baseline, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -89,6 +103,14 @@ def finish_measurement(db_path: str, baseline_path: str | Path,
     new_candidates = db.execute("SELECT COUNT(DISTINCT domain) FROM discoveries WHERE run_id=?",
                                 (baseline["job"],)).fetchone()[0]
     checks_run = visited
+    # Distinguish attempted homepages from actual Greek-language decisions.
+    # Cooldown/blocked/down observations do not contain classified homepage text.
+    classified = {r[0] for r in db.execute("""SELECT DISTINCT domain FROM observations
+          WHERE kind='homepage' AND run_id=? AND decision IN ('greek','not_greek','blank')""",
+          (baseline["job"],))}
+    cooling = {r[0] for r in db.execute("""SELECT DISTINCT domain FROM observations
+          WHERE kind='homepage' AND run_id=? AND decision='cooldown'""",
+          (baseline["job"],))}
     result = {
         "job": baseline["job"], "mode": baseline["mode"],
         "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -96,28 +118,44 @@ def finish_measurement(db_path: str, baseline_path: str | Path,
         "initial_pending_checked_this_run": len(checked_from_cohort),
         "initial_pending_accepted_greek": len(cohort_greek),
         "initial_pending_not_checked": len(initial - checked_from_cohort),
-        "homepage_domains_checked_this_run": len(checks_run),
+        "homepage_domains_checked_this_run": len(checks_run),  # legacy: any outcome
+        "homepage_domains_classified_this_run": len(classified),
+        "homepage_domains_cooldown_this_run": len(cooling),
         "new_accepted_greek_net": len(observed_new),
         "total_accepted_before": len(initial_accepted),
         "total_accepted_after": len(accepted_after),
         "domains_with_discovery_events_this_run": new_candidates,
+        "verification_only": bool(baseline.get("verification_only", False)),
+        "verify_pool": baseline.get("verify_pool"),
+        "candidate_domains_before": baseline["candidate_domains_before"],
+        "candidate_domains_after": db.execute("SELECT COUNT(*) FROM frontier").fetchone()[0],
+        "pending_before": baseline.get("pending_before"),
+        "pending_after": counts.get("pending", 0),
         "frontier_status_after": counts,
     }
     db.close()
     path = _path(out, baseline["job"], ".json")
     path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     md = [f"# Crawl comparison — {baseline['job']}", "",
-          f"Mode: **{baseline['mode']}** · Worker: **{baseline['worker']}**", "",
+          f"Mode: **{baseline['mode']}**" +
+          (f" · Verification-only pool: **{baseline['verify_pool']}**" if baseline.get('verification_only') else "") +
+          f" · Worker: **{baseline['worker']}**", "",
           "| Metric | Value |", "|---|---:|",
-          f"| Eligible pending at start | {result['initial_eligible_pending']:,} |",
-          f"| Of these, checked this run | {result['initial_pending_checked_this_run']:,} |",
+          f"| Eligible queue at start (incl. expired cooldowns) | {result['initial_eligible_pending']:,} |",
+          f"| Of these, with recorded homepage outcomes | {result['initial_pending_checked_this_run']:,} |",
           f"| Of these, currently accepted Greek | {result['initial_pending_accepted_greek']:,} |",
-          f"| Initial eligible domains not checked | {result['initial_pending_not_checked']:,} |",
-          f"| All homepage domains checked this run | {result['homepage_domains_checked_this_run']:,} |",
+          f"| Initial eligible domains without an outcome | {result['initial_pending_not_checked']:,} |",
+          f"| All homepages with an outcome this run | {result['homepage_domains_checked_this_run']:,} |",
+          f"| Homepages actually language-classified | {result['homepage_domains_classified_this_run']:,} |",
+          f"| Homepages temporarily put in cooldown | {result['homepage_domains_cooldown_this_run']:,} |",
           f"| Net new accepted Greek domains | {result['new_accepted_greek_net']:,} |",
           f"| Accepted domains before | {result['total_accepted_before']:,} |",
           f"| Accepted domains after | {result['total_accepted_after']:,} |",
-          "", "*A site in cooldown still counts as attempted, not as accepted. "
-          "Net new accepted counts are measured against the saved pre-run snapshot.*", ""]
+          f"| Candidate domains before / after | {result['candidate_domains_before']:,} / {result['candidate_domains_after']:,} |",
+          f"| Pending before / after | {result['pending_before']:,} / {result['pending_after']:,} |"
+          if result['pending_before'] is not None else "",
+          f"| New discovery events this run | {result['domains_with_discovery_events_this_run']:,} |",
+          "", "*Outcome counts include temporary failures; only the classified count "
+          "represents homepages evaluated for language. Net new Greek counts use the pre-run snapshot.*", ""]
     _path(out, baseline["job"], ".md").write_text("\n".join(md), encoding="utf-8")
     return result

@@ -86,6 +86,22 @@ Every database-reading command involved in collaboration accepts
 `output/workers/<database-stem>-<hash>/` (analysis, logs, jobs, backups), so
 **two workers on one computer** do not overwrite each other's reports.
 
+## Verification-only crawling (no new candidate discovery)
+
+Once the saved frontier is large, use the existing source-diverse scheduler to
+**verify pending homepages without collecting more hyperlinks or sitemaps**:
+
+```bash
+uv run hellas crawl --verify-only --verify-pool balanced \
+  --max-domains 450 --job verify-balanced-01
+```
+
+Use `--verify-pool broad-only` to compare candidates without balanced hints, or
+`--verify-pool all` to include both pools. No seeds are read, and the full
+homepage budget is available for pending domains. The job comparison reports
+the before/after pending and candidate counts. See
+[verification-only patch notes](VERIFY_ONLY_PATCH_NOTES.md).
+
 ## What counts as a Greek website?
 
 A site is identified by its registrable website domain (one per line). We

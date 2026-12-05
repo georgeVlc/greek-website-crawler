@@ -11,8 +11,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import shutil
 import subprocess
 import sys
+import time
 
 from greekcrawler.config import PROJECT_ROOT, load_config, workspace_for_db
 from greekcrawler.console import CompactConsole
@@ -45,7 +48,7 @@ def demo() -> None:
 
 
 def run_spider(name: str, cfg: dict, *, spider_args=None, output=None, job=None,
-               db=None, workspace="output") -> None:
+               db=None, workspace="output") -> bool:
     """Run the Scrapy spider with the same project config and a named output location."""
     user_agent = os.getenv("HELLAS_USER_AGENT", cfg["project"]["user_agent"])
     if "REPLACE_WITH_YOUR_EMAIL" in user_agent:
@@ -79,24 +82,114 @@ def run_spider(name: str, cfg: dict, *, spider_args=None, output=None, job=None,
     compact = CompactConsole()
     with log_file.open("a", encoding="utf-8") as saved:
         saved.write(f"\n--- {datetime.now(timezone.utc).isoformat()} {name} ---\n")
+        # Scrapy gets a separate process group, so ONE Ctrl+C reaches this
+        # coordinator, which forwards ONE graceful SIGINT to the spider.
         with subprocess.Popen(command, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace",
-                              bufsize=1) as process:
-            for line in process.stdout:
+                              bufsize=1, start_new_session=(os.name == "posix")) as process:
+            def show(line):
                 saved.write(line)
                 shown = compact.render(line)
                 if shown is None:
-                    continue
+                    return
                 marker = next((tag for tag in colors if tag in shown), None)
                 if color_enabled and marker:
                     print(f"{colors[marker]}{shown}\033[0m")
                 else:
                     print(shown)
-            code = process.wait()
-        if code:
+
+            interrupted = False
+            try:
+                for line in process.stdout:
+                    show(line)
+                code = process.wait()
+            except KeyboardInterrupt:
+                interrupted = True
+                print("\n[STOP] Ctrl+C received; allowing Scrapy to shut down cleanly ...",
+                      flush=True)
+                if process.poll() is None:
+                    if os.name == "posix":
+                        process.send_signal(signal.SIGINT)
+                    else:
+                        process.terminate()
+                # Continue draining the pipe: otherwise a verbose spider could
+                # block while Scrapy is flushing its final SQLite observations.
+                for line in process.stdout:
+                    show(line)
+                code = process.wait()
+        saved.flush()
+        if code and not interrupted:
             raise SystemExit(f"Crawl failed (exit code {code}); inspect {log_file} "
                              "for the complete traceback")
     print(f"Saved crawl log: {log_file}")
+    return not interrupted
+
+
+def run_crawl_batch(db, work, cfg, *, job, mode, seeds, index, total,
+                    focus_sources="", verify_only=False, verify_pool="balanced",
+                    max_domains=None, cleanup_jobdir=False):
+    """One ordinary bounded Scrapy job; always report partial saved observations."""
+    from greekcrawler.run_metrics import start_measurement, finish_measurement
+
+    measurements = work / "analysis" / "runs"
+    baseline = start_measurement(db, job, mode, cfg, index, total, folder=measurements,
+                                 verify_only=verify_only, verify_pool=verify_pool)
+    completed = False
+    try:
+        completed = run_spider("web", cfg, spider_args={"mode": mode, "seeds": seeds,
+            "run_id": job, "shard": index, "shards": total,
+            "focus_sources": focus_sources,
+            "verify_only": "1" if verify_only else "0", "verify_pool": verify_pool,
+            "max_domains": max_domains if max_domains is not None else ""},
+            job=f"{job}-{mode}-{index}of{total}", db=db, workspace=work)
+    finally:
+        # The SQLite pipeline commits observations during the run, including
+        # those completed before Ctrl+C or a spider failure.
+        results = finish_measurement(db, baseline, folder=measurements)
+        print(f"[MEASURE] starting eligible={results['initial_eligible_pending']} "
+              f"outcomes={results['initial_pending_checked_this_run']} "
+              f"classified={results['homepage_domains_classified_this_run']} "
+              f"cooldown={results['homepage_domains_cooldown_this_run']} "
+              f"accepted={results['initial_pending_accepted_greek']} "
+              f"net new Greek={results['new_accepted_greek_net']}")
+        print(f"{'Finished' if completed is not False else 'Stopped'} job {job}; "
+              f"detailed comparison in {measurements}/")
+        if completed is not False and cleanup_jobdir:
+            # Completed JOBDIR queues aren't needed for resume. Keep the
+            # interrupted job's queue and all SQLite/log/report evidence.
+            queue = work / "jobs" / f"{job}-{mode}-{index}of{total}"
+            if queue.is_dir():
+                shutil.rmtree(queue)
+    return completed is not False
+
+
+def run_continuously(*, batch, prefix, worker_index, workers, mode,
+                     pause_seconds=3):
+    """Repeat *bounded* jobs forever; each has a fresh JOBDIR and report.
+
+    This is deliberately not an unbounded Scrapy request queue. Normal crawl
+    caps, source diversity, robots.txt and per-domain throttling stay in force.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", prefix)
+    base = f"{safe}-w{worker_index}of{workers}-{stamp}"
+    print(f"[CONTINUOUS] mode={mode} worker={worker_index}/{workers}; "
+          "press Ctrl+C once to stop after Scrapy closes")
+    iteration = 0
+    try:
+        while True:
+            iteration += 1
+            job = f"{base}-{iteration:05d}"
+            print(f"[CONTINUOUS] batch={iteration} job={job}", flush=True)
+            if batch(job) is False:
+                break
+            # A brief inter-batch pause prevents rapid restarts if the frontier
+            # has temporarily run out of useful, retry-ready candidates.
+            time.sleep(pause_seconds)
+    except KeyboardInterrupt:
+        # Covers Ctrl+C while between batches or preparing a new one.
+        pass
+    print(f"[CONTINUOUS] stopped after {iteration} batch(es)")
 
 
 def parse_worker(value: str) -> tuple[int, int]:
@@ -122,6 +215,14 @@ def main(argv=None) -> None:
     crawl.add_argument("--job", help="Optional stable job name for restart/resume")
     crawl.add_argument("--focus-sources", default="",
                        help="Prioritize pending candidates attributed to comma-separated source domains")
+    crawl.add_argument("--verify-only", action="store_true",
+                       help="Check saved pending homepages without discovering new domains")
+    crawl.add_argument("--verify-pool", choices=("balanced", "broad-only", "all"),
+                       default="balanced", help="Pending cohort for --verify-only (default: balanced)")
+    crawl.add_argument("--max-domains", type=int,
+                       help="Verification homepage-check budget (up to balanced-mode maximum)")
+    crawl.add_argument("--continuous", action="store_true",
+                       help="Repeat ordinary bounded discovery+verification jobs until Ctrl+C")
 
     sub.add_parser("export", help="Export one accepted domain per line")
     sub.add_parser("status", help="Inspect pending URLs, accepted domains and productive sources")
@@ -167,24 +268,38 @@ def main(argv=None) -> None:
 
     if args.command == "crawl":
         index, total = parse_worker(args.worker)
+        if args.continuous and total > 1 and Path(db).resolve() == Path(project["database"]).resolve():
+            parser.error("partitioned continuous workers require distinct --db paths "
+                         "(never run two workers on the coordinator SQLite database)")
         mode = args.mode or project["default_mode"]
         seeds = args.seeds or project["seed_file"]
-        # a named job resumes the same crawl; unnamed runs get a fresh timestamp.
-        job = args.job or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        # snapshot the precise pre-run frontier; keep it unchanged on JOBDIR resumes.
-        from greekcrawler.run_metrics import start_measurement, finish_measurement
-        measurements = work / "analysis" / "runs"
-        baseline = start_measurement(db, job, mode, cfg, index, total, folder=measurements)
-        run_spider("web", cfg, spider_args={"mode": mode, "seeds": seeds,
-            "run_id": job, "shard": index, "shards": total,
-            "focus_sources": args.focus_sources},
-            job=f"{job}-{mode}-{index}of{total}", db=db, workspace=work)
-        results = finish_measurement(db, baseline, folder=measurements)
-        print(f"[MEASURE] starting eligible={results['initial_eligible_pending']} "
-              f"checked={results['initial_pending_checked_this_run']} "
-              f"accepted={results['initial_pending_accepted_greek']} "
-              f"net new Greek={results['new_accepted_greek_net']}")
-        print(f"Finished job {job}; detailed comparison in {measurements}/")
+        if args.verify_only:
+            if mode != "balanced":
+                parser.error("--verify-only requires --mode balanced (or no --mode)")
+            if args.seeds:
+                parser.error("--verify-only reads the saved frontier, not a --seeds file")
+            if args.max_domains is not None and not 1 <= args.max_domains <= cfg["discovery"]["balanced"]["max_domains"]:
+                parser.error("--max-domains must be 1..%d" % cfg["discovery"]["balanced"]["max_domains"])
+        elif args.verify_pool != "balanced" or args.max_domains is not None:
+            parser.error("--verify-pool and --max-domains require --verify-only")
+        if args.continuous and args.verify_only:
+            parser.error("--continuous discovers and verifies; it cannot be combined with --verify-only")
+        if args.continuous:
+            # Include worker and session in each run ID; never reuse JOBDIRs or
+            # overwrite per-batch comparison baselines when the CLI restarts.
+            prefix = args.job or f"continuous-{mode}"
+            run_continuously(
+                batch=lambda job: run_crawl_batch(
+                    db, work, cfg, job=job, mode=mode, seeds=seeds,
+                    index=index, total=total, focus_sources=args.focus_sources,
+                    cleanup_jobdir=True),
+                prefix=prefix, worker_index=index, workers=total, mode=mode)
+        else:
+            job = args.job or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            run_crawl_batch(db, work, cfg, job=job, mode=mode, seeds=seeds,
+                            index=index, total=total, focus_sources=args.focus_sources,
+                            verify_only=args.verify_only, verify_pool=args.verify_pool,
+                            max_domains=args.max_domains)
     elif args.command == "export":
         from greekcrawler.results import export_results
         print(json.dumps(export_results(db, folder=work / "exports"), indent=2))
