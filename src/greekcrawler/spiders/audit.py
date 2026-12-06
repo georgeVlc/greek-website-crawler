@@ -7,6 +7,7 @@ import scrapy
 
 from greekcrawler.greek import check_html
 from greekcrawler.urls import homepage_candidates, domain_of
+from greekcrawler.redirects import REDIRECT_STATUSES, same_domain_redirect
 
 
 class SampleAuditSpider(scrapy.Spider):
@@ -26,11 +27,12 @@ class SampleAuditSpider(scrapy.Spider):
         for row in self.records:
             yield self._request(row["domain"], 0)
 
-    def _request(self, domain, candidate):
-        """Try HTTPS root, www and HTTP without crossing to a different domain."""
-        url = homepage_candidates(domain)[candidate]
+    def _request(self, domain, candidate, *, url=None, redirect_chain=()):
+        """Try homepage variants, tracking in-domain redirects and audit ownership."""
+        url = url or homepage_candidates(domain)[candidate]
         return scrapy.Request(url, callback=self.parse_home, errback=self.on_error,
                               meta={"sample_domain": domain, "candidate": candidate,
+                                    "redirect_chain": redirect_chain,
                                     "handle_httpstatus_all": True}, dont_filter=True)
 
     def _retry_or_fail(self, domain, candidate, status=None, reason=None):
@@ -47,6 +49,19 @@ class SampleAuditSpider(scrapy.Spider):
         """Classify the *current* homepage, not an internal article or language metadata."""
         domain = response.meta["sample_domain"]
         content_type = response.headers.get(b"Content-Type", b"").decode("latin1").lower()
+        if response.status in REDIRECT_STATUSES:
+            target, chain, error = same_domain_redirect(
+                response.url, response.headers.get(b"Location"), domain,
+                tuple(response.meta.get("redirect_chain", ())),
+                self.crawler.settings.getint("REDIRECT_MAX_TIMES", 4),
+            )
+            if target:
+                yield self._request(domain, response.meta["candidate"], url=target,
+                                    redirect_chain=chain)
+            else:
+                yield from self._retry_or_fail(domain, response.meta["candidate"],
+                                               response.status, error)
+            return
         if response.status in (401, 403, 429):
             yield {"domain": domain, "url": response.url, "live_status": response.status,
                    "live_ok": False, "decision": "blocked", "reason": "access_or_rate_limited"}

@@ -127,19 +127,21 @@ def run_spider(name: str, cfg: dict, *, spider_args=None, output=None, job=None,
 
 def run_crawl_batch(db, work, cfg, *, job, mode, seeds, index, total,
                     focus_sources="", verify_only=False, verify_pool="balanced",
-                    max_domains=None, cleanup_jobdir=False):
+                    max_domains=None, recover="", cleanup_jobdir=False):
     """One ordinary bounded Scrapy job; always report partial saved observations."""
     from greekcrawler.run_metrics import start_measurement, finish_measurement
 
     measurements = work / "analysis" / "runs"
     baseline = start_measurement(db, job, mode, cfg, index, total, folder=measurements,
-                                 verify_only=verify_only, verify_pool=verify_pool)
+                                 verify_only=verify_only, verify_pool=verify_pool,
+                                 recover=recover)
     completed = False
     try:
         completed = run_spider("web", cfg, spider_args={"mode": mode, "seeds": seeds,
             "run_id": job, "shard": index, "shards": total,
             "focus_sources": focus_sources,
             "verify_only": "1" if verify_only else "0", "verify_pool": verify_pool,
+            "recover": recover,
             "max_domains": max_domains if max_domains is not None else ""},
             job=f"{job}-{mode}-{index}of{total}", db=db, workspace=work)
     finally:
@@ -217,6 +219,8 @@ def main(argv=None) -> None:
                        help="Prioritize pending candidates attributed to comma-separated source domains")
     crawl.add_argument("--verify-only", action="store_true",
                        help="Check saved pending homepages without discovering new domains")
+    crawl.add_argument("--recover", choices=("redirects", "down", "cooldowns"),
+                       help="Recheck prior redirect failures, other down sites, or due cooldowns; no discovery")
     crawl.add_argument("--verify-pool", choices=("balanced", "broad-only", "all"),
                        default="balanced", help="Pending cohort for --verify-only (default: balanced)")
     crawl.add_argument("--max-domains", type=int,
@@ -268,12 +272,23 @@ def main(argv=None) -> None:
 
     if args.command == "crawl":
         index, total = parse_worker(args.worker)
-        if args.continuous and total > 1 and Path(db).resolve() == Path(project["database"]).resolve():
-            parser.error("partitioned continuous workers require distinct --db paths "
-                         "(never run two workers on the coordinator SQLite database)")
+        if (args.continuous or args.recover) and total > 1 and Path(db).resolve() == Path(project["database"]).resolve():
+            parser.error("partitioned continuous/recovery workers require distinct --db paths "
+                         "(never run worker jobs on the coordinator SQLite database)")
         mode = args.mode or project["default_mode"]
         seeds = args.seeds or project["seed_file"]
-        if args.verify_only:
+        if args.recover:
+            if args.verify_only or args.continuous:
+                parser.error("--recover cannot be combined with --verify-only or --continuous")
+            if mode != "balanced":
+                parser.error("--recover requires balanced mode")
+            if args.seeds or args.verify_pool != "balanced":
+                parser.error("--recover does not accept --seeds or --verify-pool")
+            if args.max_domains is None:
+                parser.error("--recover requires explicit --max-domains (pilot safely first)")
+            if not 1 <= args.max_domains <= cfg["discovery"]["balanced"]["max_domains"]:
+                parser.error("--max-domains must be 1..%d" % cfg["discovery"]["balanced"]["max_domains"])
+        elif args.verify_only:
             if mode != "balanced":
                 parser.error("--verify-only requires --mode balanced (or no --mode)")
             if args.seeds:
@@ -281,7 +296,7 @@ def main(argv=None) -> None:
             if args.max_domains is not None and not 1 <= args.max_domains <= cfg["discovery"]["balanced"]["max_domains"]:
                 parser.error("--max-domains must be 1..%d" % cfg["discovery"]["balanced"]["max_domains"])
         elif args.verify_pool != "balanced" or args.max_domains is not None:
-            parser.error("--verify-pool and --max-domains require --verify-only")
+            parser.error("--verify-pool and --max-domains require --verify-only or --recover")
         if args.continuous and args.verify_only:
             parser.error("--continuous discovers and verifies; it cannot be combined with --verify-only")
         if args.continuous:
@@ -299,7 +314,7 @@ def main(argv=None) -> None:
             run_crawl_batch(db, work, cfg, job=job, mode=mode, seeds=seeds,
                             index=index, total=total, focus_sources=args.focus_sources,
                             verify_only=args.verify_only, verify_pool=args.verify_pool,
-                            max_domains=args.max_domains)
+                            max_domains=args.max_domains, recover=args.recover or "")
     elif args.command == "export":
         from greekcrawler.results import export_results
         print(json.dumps(export_results(db, folder=work / "exports"), indent=2))

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 from greekcrawler.policy import targeted_candidate
-from greekcrawler.storage import connect, source_report
+from greekcrawler.storage import connect, source_report, recovery_candidates
 from greekcrawler.urls import shard_of
 
 
@@ -26,7 +26,8 @@ def _path(folder: Path, job: str, suffix: str) -> Path:
 def start_measurement(db_path: str, job: str, mode: str, cfg: dict,
                       worker_index: int = 0, workers: int = 1,
                       folder: str | Path = "output/analysis/runs",
-                      verify_only: bool = False, verify_pool: str = "balanced") -> Path:
+                      verify_only: bool = False, verify_pool: str = "balanced",
+                      recover: str = "") -> Path:
     """Freeze this worker's eligible pending cohort before scheduling any requests."""
     out = Path(folder)
     out.mkdir(parents=True, exist_ok=True)
@@ -40,14 +41,18 @@ def start_measurement(db_path: str, job: str, mode: str, cfg: dict,
     # Normal crawls also schedule expired cooldowns; verification-only
     # intentionally excludes them. Match the spider's actual eligible queue.
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    for row in db.execute("""SELECT * FROM frontier
-          WHERE status='pending' OR (? = 0 AND status='cooldown' AND cooldown_until <= ?)""",
-          (int(verify_only), now)):
+    rows = (recovery_candidates(db, recover) if recover else db.execute("""
+          SELECT * FROM frontier WHERE status='pending'
+             OR (? = 0 AND status='cooldown' AND cooldown_until <= ?)""",
+          (int(verify_only), now)))
+    for row in rows:
         if shard_of(row["domain"], workers) != worker_index:
             continue
         if mode == "focused":
             continue
-        if verify_only:
+        if recover:
+            pass  # do not limit legacy failures to balanced-hinted domains
+        elif verify_only:
             if verify_pool == "balanced" and not row["balanced_ok"]:
                 continue
             if verify_pool == "broad-only" and row["balanced_ok"]:
@@ -61,6 +66,7 @@ def start_measurement(db_path: str, job: str, mode: str, cfg: dict,
         "job": job, "mode": mode, "worker": f"{worker_index}/{workers}",
         "verification_only": bool(verify_only),
         "verify_pool": verify_pool if verify_only else None,
+        "recover": recover or None,
         "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "eligible_pending_domains": sorted(set(pending)),
         "accepted_domains_before": sorted(_names(db, """
@@ -127,6 +133,7 @@ def finish_measurement(db_path: str, baseline_path: str | Path,
         "domains_with_discovery_events_this_run": new_candidates,
         "verification_only": bool(baseline.get("verification_only", False)),
         "verify_pool": baseline.get("verify_pool"),
+        "recover": baseline.get("recover"),
         "candidate_domains_before": baseline["candidate_domains_before"],
         "candidate_domains_after": db.execute("SELECT COUNT(*) FROM frontier").fetchone()[0],
         "pending_before": baseline.get("pending_before"),
@@ -138,10 +145,11 @@ def finish_measurement(db_path: str, baseline_path: str | Path,
     path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     md = [f"# Crawl comparison — {baseline['job']}", "",
           f"Mode: **{baseline['mode']}**" +
-          (f" · Verification-only pool: **{baseline['verify_pool']}**" if baseline.get('verification_only') else "") +
+          (f" · Verification-only pool: **{baseline['verify_pool']}**" if baseline.get('verification_only') else
+           f" · Recovery pool: **{baseline['recover']}**" if baseline.get('recover') else "") +
           f" · Worker: **{baseline['worker']}**", "",
           "| Metric | Value |", "|---|---:|",
-          f"| Eligible queue at start (incl. expired cooldowns) | {result['initial_eligible_pending']:,} |",
+          f"| Eligible starting cohort (recovery if selected) | {result['initial_eligible_pending']:,} |",
           f"| Of these, with recorded homepage outcomes | {result['initial_pending_checked_this_run']:,} |",
           f"| Of these, currently accepted Greek | {result['initial_pending_accepted_greek']:,} |",
           f"| Initial eligible domains without an outcome | {result['initial_pending_not_checked']:,} |",

@@ -13,11 +13,13 @@ import scrapy
 
 from greekcrawler.config import config_hash, load_config
 from greekcrawler.greek import check_html, is_greek_word
-from greekcrawler.storage import connect, pending_candidates, sync_policy, source_report
+from greekcrawler.storage import (connect, pending_candidates, recovery_candidates,
+                                 sync_policy, source_report)
 from greekcrawler.urls import domain_of, homepage_candidates, normalize_url, shard_of
 from greekcrawler.policy import (cooldown_base, cooldown_delay, skip_reason,
                                  source_is_productive, targeted_candidate)
 from greekcrawler.frontier_queue import select_startup
+from greekcrawler.redirects import REDIRECT_STATUSES, same_domain_redirect
 
 
 class GreekWebSpider(scrapy.Spider):
@@ -27,7 +29,7 @@ class GreekWebSpider(scrapy.Spider):
 
     def __init__(self, seeds="seeds/start_urls.txt", mode="balanced", run_id="run-1",
                  shards=1, shard=0, focus_sources="", verify_only="0",
-                 verify_pool="balanced", max_domains="", **kwargs):
+                 verify_pool="balanced", max_domains="", recover="", **kwargs):
         """Load shared crawl budgets and deterministic domain ownership."""
         super().__init__(**kwargs)
         self.config = load_config()
@@ -39,6 +41,13 @@ class GreekWebSpider(scrapy.Spider):
         if flag not in ("0", "1", "false", "true", "no", "yes"):
             raise ValueError("verify_only must be true or false")
         self.verify_only = flag in ("1", "true", "yes")
+        self.recover = str(recover).strip().lower()
+        if self.recover not in ("", "redirects", "down", "cooldowns"):
+            raise ValueError("recover must be redirects, down, or cooldowns")
+        if self.recover and self.verify_only:
+            raise ValueError("--recover and --verify-only are mutually exclusive")
+        if self.recover and mode != "balanced":
+            raise ValueError("--recover requires balanced mode")
         self.verify_pool = str(verify_pool).strip().lower()
         if self.verify_pool not in ("balanced", "broad-only", "all"):
             raise ValueError("verify_pool must be balanced, broad-only or all")
@@ -48,8 +57,8 @@ class GreekWebSpider(scrapy.Spider):
             raise ValueError("--verify-pool requires --verify-only")
         if str(max_domains).strip():
             requested = int(max_domains)
-            if not self.verify_only or not 1 <= requested <= self.limits["max_domains"]:
-                raise ValueError("--max-domains requires --verify-only and a number within the mode budget")
+            if not (self.verify_only or self.recover) or not 1 <= requested <= self.limits["max_domains"]:
+                raise ValueError("--max-domains requires --verify-only or --recover and a number within the mode budget")
             self.limits["max_domains"] = requested
         self.frontier_settings = self.config["frontier"]
         self.policy = self.config["policy"]
@@ -114,8 +123,10 @@ class GreekWebSpider(scrapy.Spider):
         pending = []
         malformed = []
         if self.mode != "focused":
-            for row in pending_candidates(db, self.frontier_settings["source_yield_bonus"],
-                                          self.policy.get('source_penalties', {})):
+            candidates = (recovery_candidates(db, self.recover) if self.recover else
+                          pending_candidates(db, self.frontier_settings["source_yield_bonus"],
+                                             self.policy.get('source_penalties', {})))
+            for row in candidates:
                 if shard_of(row["domain"], self.shards) != self.shard:
                     continue
                 if self.verify_only:
@@ -127,7 +138,7 @@ class GreekWebSpider(scrapy.Spider):
                         continue
                     if self.verify_pool == "broad-only" and row["balanced_ok"]:
                         continue
-                elif self.mode == "balanced" and not row["balanced_ok"]:
+                elif not self.recover and self.mode == "balanced" and not row["balanced_ok"]:
                     continue
                 if not self.verify_only and self.mode == "targeted" and not targeted_candidate(
                         dict(row), self.targeted_sources, self.targeted_settings):
@@ -151,25 +162,28 @@ class GreekWebSpider(scrapy.Spider):
                 "policy_skip", domain, row["candidate_url"], row["source_url"],
                 row["discovery_method"] or "frontier", reason="malformed_domain")
 
-        if self.verify_only:
+        if self.verify_only or self.recover:
             # no seeds, discovery pages or candidate events in this path. using
             # the full budget converts backlog into checked homepage decisions.
-            chosen = select_startup(
-                pending, self.limits["max_domains"],
-                source_cap=self.frontier_settings.get("startup_source_cap", 20),
-                focus_sources=self.focus_sources,
-                focus_fraction=self.frontier_settings.get("focus_source_fraction", 0.75),
-                focus_source_cap=self.frontier_settings.get("focus_source_cap", 80),
-            )
+            chosen = (pending[:self.limits["max_domains"]] if self.recover else
+                      select_startup(
+                          pending, self.limits["max_domains"],
+                          source_cap=self.frontier_settings.get("startup_source_cap", 20),
+                          focus_sources=self.focus_sources,
+                          focus_fraction=self.frontier_settings.get("focus_source_fraction", 0.75),
+                          focus_source_cap=self.frontier_settings.get("focus_source_cap", 80),
+                      ))
             self.logger.info(
-                "[START] mode=verify-only pool=%s worker=%d/%d eligible=%d max_domains=%d",
-                self.verify_pool, self.shard, self.shards, len(pending), self.limits["max_domains"])
+                "[START] mode=%s pool=%s worker=%d/%d eligible=%d max_domains=%d",
+                "recovery" if self.recover else "verify-only",
+                self.recover or self.verify_pool, self.shard, self.shards,
+                len(pending), self.limits["max_domains"])
             self.logger.info("[FRONTIER-PLAN] eligible=%d selected=%d focus=%s focused=%d",
                              len(pending), len(chosen), ",".join(self.focus_sources) or "none",
                              sum(r.get("source_domain") in self.focus_sources for r in chosen))
             for row in chosen:
                 domain = row["domain"]
-                if domain in self.home_scheduled or domain in self.known_checked:
+                if domain in self.home_scheduled or (domain in self.known_checked and not self.recover):
                     continue
                 request = self._home_request(
                     domain, 0, row["source_url"], row["discovery_method"] or "frontier",
@@ -180,7 +194,8 @@ class GreekWebSpider(scrapy.Spider):
                 self.domain_count += 1
                 self.loaded_pending += 1
                 yield request
-            self.logger.info("[FRONTIER] verify-only queued=%d reserved_for_new=0 requests=%d",
+            self.logger.info("[FRONTIER] %s queued=%d reserved_for_new=0 requests=%d",
+                             "recovery" if self.recover else "verify-only",
                              self.loaded_pending, self.request_count)
             return
 
@@ -379,15 +394,57 @@ class GreekWebSpider(scrapy.Spider):
         return {"kind": kind, "domain": domain, "url": url,
                 "parent_url": parent, "discovery_method": method,
                 "run_id": self.run_id,
-                "discovery_mode": "verify-only" if self.verify_only else self.mode,
+                "discovery_mode": (f"recovery-{self.recover}" if self.recover
+                                   else "verify-only" if self.verify_only else self.mode),
                 "config_hash": self.config_hash, "policy_version": self.policy_version,
                 **extra}
+
+    def _follow_http_redirect(self, response, callback):
+        """Follow only same-domain 3xx, subject to loop, request and hop limits.
+
+        http status handling stays in the spider: automatic RedirectMiddleware
+        would otherwise hide failures or fetch another worker's domains.
+        Every hop goes through Scrapy's robots check and per-domain downloader slot.
+        """
+        meta = response.meta
+        target, chain, error = same_domain_redirect(
+            response.url, response.headers.get(b"Location"), meta["website"],
+            tuple(meta.get("redirect_chain", ())),
+            self.crawler.settings.getint("REDIRECT_MAX_TIMES", 4),
+        )
+        if error:
+            self.logger.info("[REDIRECT-STOP] domain=%s status=%s reason=%s url=%s",
+                             meta["website"], response.status, error, response.url)
+            return None, error
+        # Do not copy downloader-internal state such as retry counters,
+        # download slots, latency or Scrapy depth into a fresh redirected request.
+        retained = ("kind", "website", "parent_url", "discovery_method",
+                    "crawl_depth", "home_index", "dns_failed_hosts",
+                    "handle_httpstatus_all")
+        next_meta = {key: meta[key] for key in retained if key in meta}
+        next_meta["redirect_chain"] = chain
+        request = self._request(target, callback, next_meta,
+                                priority=self.scheduling["homepage_priority"])
+        if request is None:
+            # Budget exhaustion keeps the domain retryable; duplicates/loops
+            # move to the next homepage variant if capacity remains.
+            return None, "redirect_not_scheduled"
+        self.logger.info("[REDIRECT] domain=%s %s => %s",
+                         meta["website"], response.url, request.url)
+        return request, None
 
     def parse_homepage(self, response):
         """Apply the assignment's exact word rule to homepages only."""
         domain = response.meta["website"]
         content_type = response.headers.get(b"Content-Type", b"").decode("latin1").lower()
         valid = response.status == 200 and "html" in content_type and domain_of(response.url) == domain
+        if response.status in REDIRECT_STATUSES:
+            request, error = self._follow_http_redirect(response, self.parse_homepage)
+            if request:
+                yield request
+            else:
+                yield from self._failed_home(response.meta, response.url, response.status, error)
+            return
         if response.status == 429:
             yield from self._cooldown(response.meta, response.request.url, 'rate_limited',
                                       response.status, response.headers.get(b'Retry-After'))
@@ -422,7 +479,7 @@ class GreekWebSpider(scrapy.Spider):
                            final_url=response.url, status_code=response.status,
                            html_lang=response.css("html::attr(lang)").get(),
                            title=response.css("title::text").get(), text=text, **stats)
-        if self.verify_only:
+        if self.verify_only or self.recover:
             return
         yield from self._links(response, parent_is_greek=stats["decision"] == "greek")
         if self.limits["sitemap"]:
@@ -490,6 +547,11 @@ class GreekWebSpider(scrapy.Spider):
 
     def parse_page(self, response):
         """Follow links on internal pages without counting those pages as websites."""
+        if response.status in REDIRECT_STATUSES:
+            request, _ = self._follow_http_redirect(response, self.parse_page)
+            if request:
+                yield request
+            return
         domain = response.meta["website"]
         yield self._record("page", domain, response.request.url,
                            response.meta.get("parent_url"), response.meta["discovery_method"],
@@ -544,6 +606,11 @@ class GreekWebSpider(scrapy.Spider):
 
     def parse_sitemap(self, response):
         """Read sitemap indexes and URL lists with an explicit size cap."""
+        if response.status in REDIRECT_STATUSES:
+            request, _ = self._follow_http_redirect(response, self.parse_sitemap)
+            if request:
+                yield request
+            return
         domain = response.meta["website"]
         yield self._record("sitemap", domain, response.request.url,
                            response.meta.get("parent_url"), "sitemap",

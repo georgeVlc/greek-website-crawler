@@ -323,6 +323,42 @@ def pending_candidates(db: sqlite3.Connection, bonus: int = 60,
     return sorted(ranked, key=lambda r: (-r["rank"], r["first_seen"], r["domain"]))
 
 
+def recovery_candidates(db: sqlite3.Connection, pool: str) -> list[dict]:
+    """Return a stable one-time retry cohort, without altering the frontier.
+
+    Terminal failures are attempted at most once per recovery pool. This makes
+    repeated bounded jobs progress instead of retrying the same redirect loops.
+    Due cooldowns obey their existing retry timestamp and may recur only after
+    another cooldown expires. No 'not_greek', blank, blocked, or robots row is
+    implicitly reclassified or selected by this function.
+    """
+    if pool not in ("redirects", "down", "cooldowns"):
+        raise ValueError(f"Unknown recovery pool: {pool}")
+    if pool == "cooldowns":
+        rows = db.execute("""
+            SELECT f.* FROM frontier f
+            WHERE f.status='cooldown'
+              AND (f.cooldown_until IS NULL OR f.cooldown_until <= ?)
+        """, (utc_now(),)).fetchall()
+    else:
+        redirects = "d.status_code IN (301,302,303,307,308)"
+        condition = redirects if pool == "redirects" else f"(d.status_code IS NULL OR NOT ({redirects}))"
+        rows = db.execute(f"""
+            SELECT f.* FROM frontier f JOIN domains d ON d.domain=f.domain
+            WHERE f.status='done' AND d.decision='down'
+              AND ({condition})
+              AND NOT EXISTS (
+                SELECT 1 FROM observations o
+                WHERE o.domain=f.domain AND o.kind='homepage'
+                  AND o.discovery_mode=?
+              )
+        """, (f"recovery-{pool}",)).fetchall()
+    # Deterministic pseudo-random order for representative pilot batches.
+    # SHA also yields a stable selection across worker machines.
+    return sorted(({**dict(row), "rank": 0} for row in rows),
+                  key=lambda row: sha256(f"{pool}:{row['domain']}".encode()).digest())
+
+
 def source_report(db: sqlite3.Connection, limit: int | None = 15) -> list[dict]:
     """Count verified Greek websites attributed to each first discovery source."""
     rows = db.execute("""

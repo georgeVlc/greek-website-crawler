@@ -21,6 +21,8 @@ DOWNLOAD_MAXSIZE = int(float(CONFIG["crawl"]["max_response_mb"]) * 1024 * 1024)
 RETRY_TIMES = int(CONFIG["crawl"]["max_retries"])
 RETRY_HTTP_CODES = [500, 502, 503, 504, 522, 524]
 REDIRECT_MAX_TIMES = 4
+# Meta-refresh is an implicit redirect and could silently cross a worker boundary.
+METAREFRESH_ENABLED = False
 AUTOTHROTTLE_ENABLED = False
 DEPTH_PRIORITY = 1
 

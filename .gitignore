@@ -45,3 +45,20 @@ dist/
 
 # the submission/ folder holds explicitly frozen, reviewed final evidence
 # do not add `submission/` to this ignore file.
+
+# Downloaded external datasets (regenerate using the harvesting scripts)
+/downloads/
+*.osm.pbf
+
+# Local assistant/tool configuration; may contain credentials
+/.aws/
+/.agents/
+/.codex/
+
+# Local script backups and temporary files
+*.bak
+*.swp
+*~
+
+# Local copy of the assignment handout
+/partA.pdf
