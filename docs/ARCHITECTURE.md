@@ -1,6 +1,6 @@
-# Architecture and implementation
+# Technical reference — architecture and implementation
 
-A technical reference for the Greek website crawler. Read top to bottom for the execution story; use the [index](#index) or [file map](#17-source-file-map) to locate a component. The explanations follow the current redirect-recovery implementation and the v2 overnight orchestrator rather than older experimental guides.
+This reference follows the inspected project source, including redirect recovery, the current campaign runner, custom-coordinator snapshots, the JSONL line-reader fix and frozen-reference domain exclusions. For a concise introduction see [Project overview](PROJECT_OVERVIEW.md); for runnable commands see [Operations](OPERATIONS.md). Use the index or [file map](#17-source-file-map) to locate an implementation.
 
 ## Index
 
@@ -21,6 +21,8 @@ A technical reference for the Greek website crawler. Read top to bottom for the 
 15. [Observability and generated files](#15-observability-and-generated-files)
 16. [Limits, risks and invariants](#16-limits-risks-and-invariants)
 17. [Source-file map](#17-source-file-map)
+18. [Terminal and log message reference](#18-terminal-and-log-message-reference)
+19. [Testing, safe cleanup and compatibility](#19-testing-safe-cleanup-and-compatibility)
 
 ## 1. What the system produces
 
@@ -219,7 +221,9 @@ Valid owners are `0/W` through `(W-1)/W`. For a given **global** W, only the mat
 - Frontier rows retain earliest source metadata, maximum priority/eligibility and combined policy/cooldown state. A winning terminal homepage check takes precedence over pending/older cooldown frontier status.
 - Merges require **stopped worker copies** and should be preceded by a coordinator backup; merging is a write to the coordinator.
 
-**Important boundary:** `0/3`, `1/3`, `2/3` collectively own **all domains within their own coordinator**. The second machine runs a separate, newly imported Common Crawl cohort rather than a copy of the first machine's pending backlog. The initial import is deduplicated against a frozen reference database, but followed links may still overlap the first machine's domains, and the reference becomes stale as that machine progresses. Independent workers on different machines do not share a global rate limiter; coordinate requests if domains overlap. [Operations](OPERATIONS.md) documents the separate-cohort workflow and final offline merge.
+**Cross-machine boundary:** Two copies of `overnight_campaign.py --workers 2`, one per computer, will both run `0/2` and `1/2` and duplicate work. To process one common snapshot without overlap, assign globally disjoint partitions (`0/2` on Machine A and `1/2` on Machine B) using independent worker databases and explicit `hellas crawl --worker` commands. The local campaign wrapper does not implement a global worker-index offset. Alternatively, keep genuinely disjoint source cohorts. A frozen `--exclude-known-db` can guard new discovery and scheduling, but only relative to the reference's snapshot time. Neither approach installs a network-wide rate limiter.
+
+The reconciliation code preserves explicitly skipped `reference_known` rows even if the historical latest homepage result remains `cooldown`. This is necessary because per-cohort deduplication can mark unverified or temporarily failed domains skipped, and a later worker merge would otherwise restore their old cooldown state. The original source databases should remain untouched during final consolidation.
 
 ## 12. Campaign orchestration and lifecycle
 
@@ -232,22 +236,24 @@ Valid owners are `0/W` through `(W-1)/W`. For a given **global** W, only the mat
 5. Wait for all workers to stop; take consistent worker snapshots, extract merge copies, merge into coordinator, run `doctor`, save `manifest.json` and append to `rounds.csv`.
 6. Optionally prune *old, confirmed merged* round artifacts via `--retain-merged-rounds`, wait a configured interval, and repeat with a **new shared baseline**.
 
-`--broad-every N` makes the final discovery job broad every Nth round. `--rounds 0` means run indefinitely. A verification-only campaign uses `--discovery-jobs 0`, **provided the installed version has the zero-discovery validation change**; older v2 copies reject it. The orchestrator assumes local worker indexes `0/W ... (W-1)/W`; it **does not currently support a global partition offset** for splitting an automated campaign across machines.
+`--broad-every N` makes the final discovery job broad every Nth round. `--rounds 0` means run indefinitely. A verification-only campaign uses `--discovery-jobs 0` (supported in the inspected implementation). The orchestrator assumes local worker indexes `0/W ... (W-1)/W`; it **does not currently support a global partition offset** for splitting an automated campaign across machines.
 
 When Ctrl+C is handled, active jobs are asked to shut down gracefully and their saved results can be merged if no worker errors occurred. On errors the campaign leaves the round state for manual inspection instead of merging blindly. A crash or force kill can leave an *unmerged* round: restarting under a new campaign label without examining those worker databases may strand results.
 
-The primary space users are `output/campaigns/<campaign>/round-NNNN`, `output/workers/...` and `output/backups/...`. Early versions kept every copied SQLite database and snapshot, causing substantial disk growth. V2 retention removes older **confirmed-merged** rounds only; the most recent round(s), current coordinator, and other unrelated historical worker directories are not automatically deleted.
+The primary space users are `output/campaigns/<campaign>/round-NNNN` and the database-specific `output/workers/...` workspaces. The campaign runner reads the actual `Snapshot saved:` path and records it in the round manifest; a custom-coordinator snapshot need not be under `output/backups/`. `--retain-merged-rounds` removes **older confirmed-merged** round files, their worker workspaces and related snapshots after the merge succeeds. The newest retained rounds and unrelated historical data are not removed. Disk checks occur between rounds, not continuously.
 
 ## 13. Seed and dataset ingestion
 
 `seeds/start_urls.txt` is the small default seed list. Other curated lists can be passed via `--seeds`. Directory pages with non-root paths are fetched directly in addition to the website homepage, allowing outgoing links to be discovered from the intended member list.
 
-`hellas import-seeds FILE...` converts supported lists into a local `seeds/imported.txt`; by itself it does not insert every domain into the SQLite frontier. The standalone `scripts/ingest_candidates.py` **does** insert domain candidates (with dataset provenance) into the coordinator without network traffic. It filters invalid/skipped/already-known domains; use it once per bulk cohort and pause coordinator-changing campaigns before importing. Other ingestion scripts:
+`scripts/ingest_candidates.py` inserts bulk candidate domains with provenance into the durable frontier **without network traffic**. It filters malformed domains, policy exclusions and known records; never bulk-import into an actively merging coordinator. The source and ingest run are recorded with each candidate. Related acquisition scripts:
 
-- `scripts/harvest_osm_websites.py`: extracts `website`/`contact:website` URLs from a locally downloaded Greece OSM PBF (requires `osmium`).
-- `scripts/harvest_cc_graph.py`: streams Common Crawl's compressed, tab-separated domain-vertices file, reverses dot-separated names such as `gr.example` to `example.gr`, restricts to Greek TLDs, deduplicates against a frozen SQLite database, and writes both a complete seed list and a deterministic pilot. This runs offline and is **not** the same as `hellas commoncrawl`. The separate cohort is then bulk-imported using `scripts/ingest_candidates.py`.
-- `hellas commoncrawl`: bounded lookups for URLs under **already known** seed domains, not mining the worldwide graph.
-- `seeds/acquisition_v2_*.txt`, `seeds/new_directory_hubs.txt`, `seeds/osm-greece.txt`: hand-curated or locally produced candidate sources; large candidate lists belong in the durable frontier, not repeated seed-page loops.
+- `scripts/harvest_osm_websites.py`: extracts `website`/`contact:website` URLs from a local Greece OpenStreetMap PBF (optional `osmium` package).
+- `scripts/harvest_cc_graph.py`: streams the compressed Common Crawl domain-vertices file, reconstructs dot-separated reversed domains (e.g. `gr.example` becomes `example.gr`), restricts to Greek TLDs, deduplicates against a frozen reference SQLite database and writes both a complete seed list and deterministic pilot list. It does **not** make live requests.
+- `scripts/deduplicate_cc_pending.py`: previews overlap against a frozen read-only reference, optionally snapshots the CC coordinator and marks its still-pending/cooldown known domains as skipped. It never removes accepted homepage decisions. The spider's matching `--exclude-known-db` guard prevents subsequent discovery from revisiting that reference cohort.
+- `seeds/start_urls.txt`, `seeds/osm-greece.txt`, `seeds/commoncrawl-gr-2026.txt` and `seeds/commoncrawl-gr-2026-pilot.txt`: the surviving checked-in seed inputs. Large list imports belong in the durable frontier, not repeated seed-page loops.
+
+An older online Common Crawl CDX lookup command and a redundant seed-file conversion command are **not included in this reduced branch**. The project uses the offline domain graph extractor and the provenance-preserving SQLite importer instead. Historical curated mini-list experiments are retained in Git history, not in this checkout.
 
 ## 14. Exports, sample, audit, score and report
 
@@ -299,11 +305,14 @@ This tests current site accessibility and consistency; it is **not fully indepen
 
 ## 17. Source-file map
 
-The path names below are repository-relative. Files mentioned as optional must exist on the checked-out branch for their commands to work.
+The path names below are repository-relative; this table maps the reduced branch, not obsolete experimental scripts. Files marked optional require their extras to be installed.
 
 | File / directory | Responsibility and main entry points |
 | --- | --- |
-| `README.md` | Entry point, scope and links to these two docs |
+| `README.md` | Entry point, scope and documentation links |
+| `docs/PROJECT_OVERVIEW.md` | Concise conceptual overview |
+| `docs/ARCHITECTURE.md` | Technical mechanics and source map |
+| `docs/OPERATIONS.md` | Runnable lifecycle commands and safety checklist |
 | `config/project.yaml` | All run modes, network/policy/qualification limits, sources, sample seed and DB path |
 | `pyproject.toml`, `uv.lock`, `.python-version` | Package entry point, Python dependencies and reproducible environment |
 | `scrapy.cfg` | Scrapy application configuration |
@@ -324,15 +333,12 @@ The path names below are repository-relative. Files mentioned as optional must e
 | `src/greekcrawler/results.py` | Accepted list/CSV exports, random sampling, live score calculation |
 | `src/greekcrawler/analysis.py` | Aggregate diagnostic JSON/Markdown and available crawl-log parsing |
 | `src/greekcrawler/console.py` | Compact human-readable Scrapy console event filtering |
-| `src/greekcrawler/seed_import.py` | Batch seed-list conversion utility (`hellas import-seeds`) |
-| `src/greekcrawler/commoncrawl.py` | Bounded lookup of pages for existing domains (`hellas commoncrawl`) |
 | `src/greekcrawler/report.py` | PDF report/figure generation from final score and exports |
 | `scripts/overnight_campaign.py` | Local concurrent worker rounds; snapshots, merge, manifests, safe retention (v2) |
-| `scripts/campaign_disk_cleanup.py` | Dry-run/guarded cleanup of older *merged* campaign rounds |
-| `scripts/recovery_inspect.py` | Database health, recovery-cohort and worker ownership diagnostics |
 | `scripts/ingest_candidates.py` | One-time bulk domain import to SQLite with provenance, no crawling |
 | `scripts/harvest_osm_websites.py` | Offline OSM PBF website-tag extraction |
 | `scripts/harvest_cc_graph.py` | Offline Common Crawl reversed-domain extraction, frozen-reference deduplication and deterministic pilot list |
+| `scripts/deduplicate_cc_pending.py` | Dry-run / backup-backed reference-domain cleanup for the independent CC frontier |
 | `seeds/` | Default and curated URL lists, plus generated domain candidate input files |
 | `examples/site/` | Offline Greek-check demonstration fixtures |
 | `tests/` | Unit and spider tests for rule, URL/domain handling, policy, crawl modes, partition/merge and recovery |
@@ -341,3 +347,43 @@ The path names below are repository-relative. Files mentioned as optional must e
 | `submission/` | Reviewed, Git-trackable final accepted list and sample evidence |
 | `.github/workflows/ci.yml` | Repository CI workflow |
 | `output/` | Entire local-generated state (databases, backups, logs, campaigns, exports, sample); Git-ignored |
+
+## 18. Terminal and log message reference
+
+`cli.run_spider()` captures the **full Scrapy output** to the database-specific `logs/<job>.log`; `console.CompactConsole` filters the terminal for significant events. Some detailed `[REDIRECT]`, `[HOME-FALLBACK]`, `[FRONTIER-PLAN]` and `[INVALID-URL]` messages may appear only in the full log; this does not mean they were not recorded.
+
+| Marker / field | Emitted by | Meaning / how to interpret it |
+| --- | --- | --- |
+| `[START]` | `web.start()` | Run mode, worker owner, eligible pending domains or seed count |
+| `[POLICY]` | `web.start()` | Previously skipped/restored and currently cooling domains loaded from DB |
+| `[EXCLUDE]` | `web.start()` | A separate frozen database of known domains was loaded; guard active |
+| `[FRONTIER-PLAN]` | `web.start()` | Number eligible, selected from the startup queue and source-focus share |
+| `[FRONTIER]` | `web.start()` | Startup queue size; some domain budget reserved for newly found links |
+| `[DISCOVER]` | `web._save_candidate()` | A candidate was recorded, **not** necessarily checked or accepted |
+| `[QUEUE]` | `web._discover()` | A website's homepage request was scheduled |
+| `[SEED-PAGE]` | `web.start()` | A deep directory URL was separately scheduled after its homepage |
+| `[REDIRECT]` / `[REDIRECT-STOP]` | spider | In-domain redirect hop scheduled / redirected request refused (loop, foreign domain, limit, missing location) |
+| `[HOME-FALLBACK]` | spider | Transport failure caused a different homepage host/scheme variant to be tried |
+| `[ACCEPT]` | spider | HTTP-200 HTML homepage has nonzero word count and Greek share ≥ 0.5 |
+| `[REJECT]` | spider | HTTP-200 HTML homepage classified `not_greek` or `blank`; not a transport failure |
+| `[BLOCKED]` | spider | HTTP 401/403 or robots denial; not evidence of non-Greek content |
+| `[DOWN]` | spider | Homepage alternatives exhausted after non-HTML, non-success or disallowed redirect outcome |
+| `[COOLDOWN]` | spider | Temporary network/server/rate-limit failure; emits reason, failure number and retry delay |
+| `[DEFER]` | spider | Request/domain budget reached without a terminal homepage decision; candidate may stay pending |
+| `[SKIP]` / `[INVALID-DOMAIN]` | spider | Policy/exclusion or invalid candidate; preserved as skipped evidence |
+| `[DNS]` / `[TLS]` / `[RETRY]` / `[SIZE]` | `console.py` | Compact diagnostics; inspect complete Scrapy log for specific exceptions |
+| `[ERROR]` / `[SCRAPY]` | spider / console | Fetch or asynchronous error; read full log if a job fails |
+| `[FINISH]` | `web.closed()` | Job-level request/candidate/classification and error **event** counts |
+| `[MEASURE]` | `run_metrics.py` via CLI | Start-cohort comparisons and net accepted growth for that **worker job** |
+| `ROUND N MERGED` | orchestrator | Coordinator has absorbed all stopped workers of that round; authoritative round growth |
+| `PRUNE round-...` | orchestrator | Old confirmed-merged round data was deleted to recover disk; current coordinator unaffected |
+
+`[MEASURE] outcomes=...` counts initial-cohort homepages with an observation, while `classified=...` counts actual language-classified homepages. `accepted=...` in that line is the number currently accepted *within the original eligible cohort*; `net new Greek=...` is the change in accepted membership across the whole job. `[FINISH] greek=...` counts Greek acceptance events **during that job**, which may include domains already accepted in a previous database snapshot; do not sum it across workers to estimate the globally unique total. The reliable final N is `hellas doctor`/`hellas status` on the **stopped merged coordinator**.
+
+## 19. Testing, safe cleanup and compatibility
+
+The project includes fast offline regression tests for URL validation, Unicode classification, source policy, retries/cooldowns, domain slots, DNS/TLS and redirect fallbacks, discovery queue budgets, verification-only and recovery flows, SQLite snapshots/merges, reference exclusions, random sampling, and collaboration. The most valuable tests are those guarding actual past failure modes; they remain even in the reduced branch. Use `uv run --locked python -m pytest -q` after each refactor and at least one bounded crawl against a disposable independent SQLite file before promoting the branch to `main`.
+
+Removed from this experimental branch: the old CDX lookup command/module, a duplicate CLI seed-file converter, an older recovery-inspection helper, an obsolete manual disk-cleanup script that assumed the default database's snapshot location, and three historical tiny curated seed lists. These removals do **not** change the four crawler modes, SQLite schema, registered-domain partitioning, explicit recovery, audits, report generation, or the current Common Crawl bulk importer. Git history retains the removed scripts and lists if they prove useful again.
+
+The uploaded review archive intentionally omitted the large committed seed list, `uv.lock`, the demo HTML examples and some repository metadata; this experimental **patch** changes only listed tracked paths. Apply it on a separate branch in a **complete Git checkout**, rather than replacing your entire working tree with the review archive.

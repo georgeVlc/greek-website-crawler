@@ -247,9 +247,6 @@ def main(argv=None) -> None:
     receive.add_argument("--worker", required=True, help="This worker: 0/2 or 1/2")
     snap = sub.add_parser("snapshot", help="Back up SQLite and key research outputs as ZIP")
     snap.add_argument("--name", required=True, help="Unique snapshot label, e.g. worker0-dec04")
-    imported = sub.add_parser("import-seeds", help="Import plain-text / CSV / JSONL / gzip URLs")
-    imported.add_argument("files", nargs="+")
-    sub.add_parser("commoncrawl", help="Find extra URLs from known seed domains")
 
     report = sub.add_parser("report", help="Generate the three-page PDF after scoring")
     report.add_argument("--team", required=True, help="Comma-separated team names")
@@ -393,19 +390,6 @@ def main(argv=None) -> None:
         print(json.dumps(report, indent=2))
         if report["sqlite_integrity"] != "ok":
             raise SystemExit("Database integrity check failed")
-    elif args.command == "import-seeds":
-        from greekcrawler.seed_import import import_seeds
-        settings = cfg["import"]
-        print(json.dumps(import_seeds(args.files, "seeds/imported.txt",
-              settings["per_domain"], settings["limit"]), indent=2))
-    elif args.command == "commoncrawl":
-        from greekcrawler.commoncrawl import discover_urls
-        user_agent = os.getenv("HELLAS_USER_AGENT", project["user_agent"])
-        if "REPLACE_WITH_YOUR_EMAIL" in user_agent:
-            raise SystemExit("Set a contact-bearing HELLAS_USER_AGENT first")
-        c = cfg["commoncrawl"]
-        print(json.dumps(discover_urls(project["seed_file"], "seeds/commoncrawl.txt",
-              c["indexes"], c["per_domain"], c["delay_seconds"], user_agent), indent=2))
     elif args.command == "report":
         from greekcrawler.report import make_pdf
         out = str(work / "report" / "assignment2_report.pdf")
