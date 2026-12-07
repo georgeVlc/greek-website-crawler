@@ -19,8 +19,9 @@ class SampleAuditSpider(scrapy.Spider):
     def __init__(self, sample="output/sample/sample.jsonl", **kwargs):
         """Read the immutable sampled domains and their original homepage text."""
         super().__init__(**kwargs)
-        self.records = [json.loads(line) for line in Path(sample).read_text(encoding="utf-8").splitlines()
-                        if line.strip()]
+        # Read physical JSONL records, not Unicode text line boundaries.
+        with Path(sample).open(encoding="utf-8") as handle:
+            self.records = [json.loads(line) for line in handle if line.strip()]
 
     async def start(self):
         """Submit one homepage request per sampled registrable domain."""

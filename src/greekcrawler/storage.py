@@ -463,8 +463,13 @@ def _merge_one(dst: sqlite3.Connection, src: sqlite3.Connection) -> None:
         WHERE domain IN (SELECT domain FROM domains WHERE checked_at IS NOT NULL
           AND decision NOT IN ('unverified','cooldown','skipped'))""")
     # Conversely, a newer transient homepage result must remain retryable.
+    # An explicit frozen-reference exclusion must survive worker merges even
+    # when a historical homepage decision is still 'cooldown'.
     dst.execute("""UPDATE frontier SET status='cooldown' WHERE domain IN
-        (SELECT domain FROM domains WHERE decision='cooldown')""")
+        (SELECT domain FROM domains WHERE decision='cooldown')
+        AND NOT (status='skipped' AND skip_reason='reference_known')""")
+    dst.execute("""UPDATE frontier SET cooldown_until=NULL
+        WHERE status='skipped' AND skip_reason='reference_known'""")
 
 
 def merge_databases(target: str, inputs: list[str]) -> None:

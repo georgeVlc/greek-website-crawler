@@ -72,3 +72,28 @@ def test_live_audit_scores_current_homepages_not_historical_predictions(tmp_path
     assert (score["N"], score["n"], score["k"]) == (3, 3, 2)
     assert abs(score["P"] - 2) < 1e-10
     assert abs(score["Score"] - 11/6) < 1e-10
+
+
+def test_jsonl_sample_with_unicode_line_separators_scores(tmp_path):
+    """U+2028 and U+2029 inside homepage text must not split JSONL records."""
+    db = make_small_database(tmp_path / "local.db")
+    db.close()
+    folder = tmp_path / "sample"
+    draw_sample(str(tmp_path / "local.db"), str(folder), seed=12, size=200)
+    sample_file = folder / "sample.jsonl"
+    with sample_file.open(encoding="utf-8") as handle:
+        rows = [json.loads(line) for line in handle]
+    rows[0]["original_text"] += "\u2028ελληνικά\u2029ελληνικά\u0085ελληνικά"
+    with sample_file.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    audit_path = folder / "audit.jsonl"
+    with audit_path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps({
+                "domain": row["domain"], "live_ok": True, "live_status": 200,
+                "decision": "greek", "text": "Γεια σας φίλοι\u2028κόσμε\u2029",
+            }, ensure_ascii=False) + "\n")
+    result = score_sample(str(folder), str(audit_path))
+    assert result["n"] == 3
+    assert result["k"] == 3

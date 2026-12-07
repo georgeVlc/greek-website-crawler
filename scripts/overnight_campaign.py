@@ -146,12 +146,16 @@ def run_worker(i: int, n: int, rd: Path, args, round_num: int, label: str) -> bo
                '--worker', f'{i}/{n}', '--db', str(db), '--job', name]
         if args.seeds:
             cmd += ['--seeds', args.seeds]
+        if args.exclude_known_db:
+            cmd += ['--exclude-known-db', str(Path(args.exclude_known_db).resolve())]
         actions.append((name, cmd))
     for jobnum in range(1, args.verify_jobs + 1):
         name = f'{label}-r{round_num:04d}-w{i}-v{jobnum:02d}'
         cmd = ['uv', 'run', '--locked', 'hellas', 'crawl', '--mode', 'balanced',
                '--verify-only', '--verify-pool', 'all', '--max-domains', str(args.verify_budget),
                '--worker', f'{i}/{n}', '--db', str(db), '--job', name]
+        if args.exclude_known_db:
+            cmd += ['--exclude-known-db', str(Path(args.exclude_known_db).resolve())]
         actions.append((name, cmd))
     for j, (name, cmd) in enumerate(actions):
         if STOP.is_set():
@@ -223,7 +227,16 @@ def prune_completed_rounds(campaign_dir: Path, label: str, keep_last: int) -> No
             safe = re.sub(r"[^A-Za-z0-9_-]", "_", resolved.stem)[:40] or 'worker'
             digest = sha256(str(resolved).encode('utf-8')).hexdigest()[:8]
             workspaces.append(ROOT / 'output' / 'workers' / f'{safe}-{digest}')
-        baseline = ROOT / 'output' / 'backups' / f'{label}-r{round_num:04d}-baseline.zip'
+        # Snapshot storage depends on --db: nondefault coordinators put backups
+        # under output/workers/<coordinator-workspace>/backups, not output/backups.
+        baseline = Path(manifest.get('baseline') or
+                        ROOT / 'output' / 'backups' / f'{label}-r{round_num:04d}-baseline.zip')
+        if not baseline.is_absolute():
+            baseline = ROOT / baseline
+        expected_name = f'{label}-r{round_num:04d}-baseline.zip'
+        if (baseline.name != expected_name or
+                not baseline.resolve().is_relative_to((ROOT / 'output').resolve())):
+            raise RuntimeError(f'Unsafe baseline cleanup path: {baseline}')
         # Preserve the small research provenance before removing large round state.
         archive.mkdir(parents=True, exist_ok=True)
         preserved = archive / f'{rd.name}.json'
@@ -254,6 +267,8 @@ def parse_args():
     p.add_argument('--rounds', type=int, default=0, help='0=repeat indefinitely until Ctrl+C')
     p.add_argument('--seeds', default='', help='Optional SMALL directory-hub seed file; not the OSM bulk candidate file')
     p.add_argument('--coordinator', default='output/crawl.sqlite3')
+    p.add_argument('--exclude-known-db', default='',
+                   help='Frozen reference SQLite database of already-known domains')
     p.add_argument('--campaign', default='night-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
     p.add_argument('--between-jobs', type=float, default=3)
     p.add_argument('--between-rounds', type=float, default=20)
@@ -281,6 +296,16 @@ def main():
         raise SystemExit(f'Coordinator DB not found: {coordinator}')
     if args.seeds and not (ROOT / args.seeds).is_file():
         raise SystemExit(f'--seeds file not found: {args.seeds}')
+    if args.exclude_known_db:
+        excluded = (ROOT / args.exclude_known_db).resolve()
+        if not excluded.is_file() or excluded == coordinator:
+            raise SystemExit('--exclude-known-db must be an existing, separate frozen database')
+        with sqlite3.connect(excluded.as_uri() + '?mode=ro', uri=True) as reference:
+            known = reference.execute('SELECT COUNT(*) FROM domains').fetchone()[0]
+            if known == 0:
+                raise SystemExit('--exclude-known-db reference is empty')
+        args.exclude_known_db = str(excluded)
+        note(f'Excluding domains in {excluded} ({known:,} reference records)')
     initial = status(coordinator)
     campaign_dir = ROOT / 'output' / 'campaigns' / args.campaign
     note(f'Coordinator={coordinator} initial={initial}')
@@ -326,9 +351,15 @@ def main():
                 write_json(rd / 'manifest.json', manifest)
                 snap_name = f'{args.campaign}-r{run_no:04d}-baseline'
                 # Freeze coordinator; workers are created from *identical* SQLite snapshot.
-                zipfile_output = ROOT / 'output' / 'backups' / (snap_name + '.zip')
-                cli('snapshot', '--db', str(coordinator), '--name', snap_name,
-                    log_path=rd / 'logs' / 'baseline.log')
+                result = cli('snapshot', '--db', str(coordinator), '--name', snap_name,
+                             log_path=rd / 'logs' / 'baseline.log')
+                match = re.search(r'Snapshot saved:\s*(.+?\.zip)\s*$', result, re.M)
+                if not match:
+                    raise RuntimeError(f'Could not locate baseline snapshot in command output: {result!r}')
+                zipfile_output = Path(match.group(1).strip())
+                if not zipfile_output.is_absolute():
+                    zipfile_output = ROOT / zipfile_output
+                zipfile_output = zipfile_output.resolve()
                 if not zipfile_output.is_file():
                     raise RuntimeError(f'Baseline snapshot missing: {zipfile_output}')
                 for i in range(args.workers):

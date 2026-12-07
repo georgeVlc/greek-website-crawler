@@ -127,7 +127,7 @@ def run_spider(name: str, cfg: dict, *, spider_args=None, output=None, job=None,
 
 def run_crawl_batch(db, work, cfg, *, job, mode, seeds, index, total,
                     focus_sources="", verify_only=False, verify_pool="balanced",
-                    max_domains=None, recover="", cleanup_jobdir=False):
+                    max_domains=None, recover="", exclude_known_db="", cleanup_jobdir=False):
     """One ordinary bounded Scrapy job; always report partial saved observations."""
     from greekcrawler.run_metrics import start_measurement, finish_measurement
 
@@ -141,7 +141,7 @@ def run_crawl_batch(db, work, cfg, *, job, mode, seeds, index, total,
             "run_id": job, "shard": index, "shards": total,
             "focus_sources": focus_sources,
             "verify_only": "1" if verify_only else "0", "verify_pool": verify_pool,
-            "recover": recover,
+            "recover": recover, "exclude_known_db": exclude_known_db,
             "max_domains": max_domains if max_domains is not None else ""},
             job=f"{job}-{mode}-{index}of{total}", db=db, workspace=work)
     finally:
@@ -213,6 +213,8 @@ def main(argv=None) -> None:
     crawl = sub.add_parser("crawl", help="Discover domains and check their homepages")
     crawl.add_argument("--mode", choices=("focused", "balanced", "targeted", "broad"))
     crawl.add_argument("--seeds", help="Alternative seed file (default: shared YAML)")
+    crawl.add_argument("--exclude-known-db", default="",
+                       help="Frozen reference SQLite DB: do not revisit its domains")
     crawl.add_argument("--worker", default="0/1", help="Optional domain partition: 0/2 or 1/2")
     crawl.add_argument("--job", help="Optional stable job name for restart/resume")
     crawl.add_argument("--focus-sources", default="",
@@ -307,14 +309,15 @@ def main(argv=None) -> None:
                 batch=lambda job: run_crawl_batch(
                     db, work, cfg, job=job, mode=mode, seeds=seeds,
                     index=index, total=total, focus_sources=args.focus_sources,
-                    cleanup_jobdir=True),
+                    exclude_known_db=args.exclude_known_db, cleanup_jobdir=True),
                 prefix=prefix, worker_index=index, workers=total, mode=mode)
         else:
             job = args.job or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             run_crawl_batch(db, work, cfg, job=job, mode=mode, seeds=seeds,
                             index=index, total=total, focus_sources=args.focus_sources,
                             verify_only=args.verify_only, verify_pool=args.verify_pool,
-                            max_domains=args.max_domains, recover=args.recover or "")
+                            max_domains=args.max_domains, recover=args.recover or "",
+                            exclude_known_db=args.exclude_known_db)
     elif args.command == "export":
         from greekcrawler.results import export_results
         print(json.dumps(export_results(db, folder=work / "exports"), indent=2))

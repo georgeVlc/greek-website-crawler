@@ -131,15 +131,19 @@ def score_sample(folder: str, audit_path: str | None = None, offline=False) -> d
     """Recompute n/k/P/Score; fail if the required live-check file is absent."""
     out = Path(folder)
     info = json.loads((out / "sampling.json").read_text(encoding="utf-8"))
-    sample = [json.loads(line) for line in (out / "sample.jsonl").read_text(encoding="utf-8").splitlines()]
+    # Iterate physical LF-delimited records: str.splitlines() also splits on
+    # Unicode U+0085/U+2028/U+2029, which may occur inside homepage JSON text.
+    with (out / "sample.jsonl").open(encoding="utf-8") as handle:
+        sample = [json.loads(line) for line in handle if line.strip()]
     if not offline and not audit_path:
         raise ValueError("Supply --audit output/sample/audit.jsonl, or --offline for a non-final demo")
     live = {}
     if audit_path:
-        for line in Path(audit_path).read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                row = json.loads(line)
-                live[row["domain"]] = row
+        with Path(audit_path).open(encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    row = json.loads(line)
+                    live[row["domain"]] = row
     records = []
     for row in sample:
         original = greek_stats(row["original_text"])

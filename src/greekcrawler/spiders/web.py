@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+import sqlite3
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
@@ -29,7 +30,7 @@ class GreekWebSpider(scrapy.Spider):
 
     def __init__(self, seeds="seeds/start_urls.txt", mode="balanced", run_id="run-1",
                  shards=1, shard=0, focus_sources="", verify_only="0",
-                 verify_pool="balanced", max_domains="", recover="", **kwargs):
+                 verify_pool="balanced", max_domains="", recover="", exclude_known_db="", **kwargs):
         """Load shared crawl budgets and deterministic domain ownership."""
         super().__init__(**kwargs)
         self.config = load_config()
@@ -42,6 +43,8 @@ class GreekWebSpider(scrapy.Spider):
             raise ValueError("verify_only must be true or false")
         self.verify_only = flag in ("1", "true", "yes")
         self.recover = str(recover).strip().lower()
+        self.exclude_known_db = str(exclude_known_db).strip()
+        self.excluded_known: set[str] = set()
         if self.recover not in ("", "redirects", "down", "cooldowns"):
             raise ValueError("recover must be redirects, down, or cooldowns")
         if self.recover and self.verify_only:
@@ -104,6 +107,19 @@ class GreekWebSpider(scrapy.Spider):
         unvisited domains across *different* jobs, modes and restarts.
         """
         db_path = self.crawler.settings.get("HELLAS_DB", self.config["project"]["database"])
+        if self.exclude_known_db:
+            baseline = Path(self.exclude_known_db).resolve()
+            if baseline == Path(db_path).resolve():
+                raise ValueError("--exclude-known-db cannot equal the active worker database")
+            if not baseline.is_file():
+                raise FileNotFoundError(f"Reference database not found: {baseline}")
+            with sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True) as reference:
+                self.excluded_known = {row[0] for row in reference.execute(
+                    "SELECT domain FROM domains UNION SELECT domain FROM frontier")}
+            if not self.excluded_known:
+                raise ValueError("Reference database has no domains")
+            self.logger.info("[EXCLUDE] frozen reference=%s known=%d",
+                             baseline, len(self.excluded_known))
         db = connect(db_path)
         changes = sync_policy(db, self.policy, self.run_id)
         self.known_checked = {r[0] for r in db.execute(
@@ -127,6 +143,8 @@ class GreekWebSpider(scrapy.Spider):
                           pending_candidates(db, self.frontier_settings["source_yield_bonus"],
                                              self.policy.get('source_penalties', {})))
             for row in candidates:
+                if row["domain"] in self.excluded_known:
+                    continue
                 if shard_of(row["domain"], self.shards) != self.shard:
                     continue
                 if self.verify_only:
@@ -205,7 +223,7 @@ class GreekWebSpider(scrapy.Spider):
             if text and not text.startswith("#"):
                 url = normalize_url(text)
                 domain = domain_of(url) if url else None
-                if domain:
+                if domain and domain not in self.excluded_known:
                     seeds.append(url)
                     self.seed_domains.add(domain)
         self.logger.info("[START] mode=%s worker=%d/%d seeds=%d pending_available=%d "
@@ -302,6 +320,8 @@ class GreekWebSpider(scrapy.Spider):
 
     def _save_candidate(self, domain, url, parent, method, balanced_ok):
         """Store a candidate and apply hard exclusions before scheduling requests."""
+        if domain in self.excluded_known:
+            return
         self.seen_candidates.add(domain)
         eligible = bool(balanced_ok or domain.endswith('.gr') or domain in self.seed_domains)
         yield self._record('candidate', domain, url, parent, method,
@@ -319,7 +339,7 @@ class GreekWebSpider(scrapy.Spider):
     def _discover(self, url, parent, method, depth, balanced_ok=False, priority=None):
         """Save every new candidate, even if this job cannot visit it yet."""
         domain = domain_of(url)
-        if not domain:
+        if not domain or domain in self.excluded_known:
             return
         if domain not in self.seen_candidates:
             if len(self.seen_candidates) >= self.config['crawl']['max_candidates_per_run']:
