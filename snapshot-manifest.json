@@ -1,7 +1,0 @@
-{
-  "created_utc": "2026-12-08T17:50:38.409084+00:00",
-  "source_db": "output/final-merge-20261208/merged.sqlite3",
-  "name": "combined-overnight-20261208",
-  "database_sha256": "c75ed2df94fd519e3c3dc26cc1815c776a7d784a97cc63c5226a56330d31f030",
-  "note": "Backup for research/merge, not a shared live worker database"
-}
