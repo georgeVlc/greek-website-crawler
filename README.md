@@ -4,6 +4,7 @@ Scrapy + SQLite crawler for **Assignment 2, Part A**. The crawler finds distinct
 
 ## Start here
 
+- **[Submission notebook](notebooks/assignment2_partA.ipynb)** — from the repository root, run `uv sync --locked --all-extras` followed by `uv run --locked jupyter lab notebooks/assignment2_partA.ipynb`. Select the project’s Python kernel and **Run All**. The notebook uses the [included crawl evidence](submission/) to draw the 200-domain sample, compute the saved-homepage score, and generate three figures. Only the optional live audit contacts websites. The annotated figures notebook uses an earlier local dataset.
 - **[Run the Common Crawl campaign](docs/OPERATIONS.md)** — short, complete workflow: install, import the new `.gr` seed list, run a pilot, start an automated discovery + verification campaign, monitor, stop, and transfer/merge its results.
 - **[Architecture and source-file map](docs/ARCHITECTURE.md)** — indexed explanation of fetching, network failures, redirects, classification, scheduling, SQLite, partitioning, merging, and where each part is implemented.
 
